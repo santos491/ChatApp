@@ -105,7 +105,3 @@ Edit `config.py` to customize
 **Out of memory**
 - Reduce `CHUNK_SIZE` to create smaller chunks
 - Close other applications to free up RAM
-
-## 📝 License
-
-MIT License - feel free to use this project however you'd like!
