@@ -1,0 +1,16 @@
+__pycache__/
+*.py[cod]
+*.pyo
+*.pyd
+*.sqlite3
+*.db
+*.log
+.env
+.env.*
+.git
+.gitignore
+.vscode/
+.idea/
+.DS_Store
+chroma_db/
+temp_uploads/
