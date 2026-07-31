@@ -217,6 +217,48 @@ class RAGEngine:
         ]
         return any(question_lower == greeting or question_lower.startswith(greeting) for greeting in greetings)
 
+    def _persist_user_message(self, conversation_id: str, question: str, username: str | None) -> None:
+        try:
+            self.db_messages.save_message(conversation_id, "user", question, username=username)
+        except Exception as err:
+            logger.warning(
+                "pipeline[persist] no se pudo guardar mensaje de usuario | conv=%s | %s",
+                conversation_id,
+                err,
+            )
+
+    def _persist_assistant_response(
+        self,
+        conversation_id: str,
+        question: str,
+        response: str,
+        ttft_ms: float,
+        total_latency_ms: float,
+        token_count: int,
+        output_was_leaked: bool,
+        tools_executed_log: list,
+        username: str | None,
+    ) -> None:
+        try:
+            self.db_messages.save_message(conversation_id, "assistant", response, username=username)
+            self.db_messages.registrar_metricas_auditoria(
+                conversation_id,
+                question,
+                response,
+                ttft_ms,
+                total_latency_ms,
+                token_count,
+                output_was_leaked,
+                tools_executed_log,
+                username=username,
+            )
+        except Exception as err:
+            logger.warning(
+                "pipeline[persist] no se pudo guardar respuesta del asistente | conv=%s | %s",
+                conversation_id,
+                err,
+            )
+
     def query_stream(self, question: str, conversation_id: str, username: str = None) -> Generator[dict, None, None]:
         """Ejecuta la query aplicando estructura nativa de mensajes de chat y streaming."""
         start_time = time.time()
@@ -236,7 +278,17 @@ class RAGEngine:
 
         # 2. Recuperar hilos conversacionales históricos PRIMERO
         yield {"type": "phase", "content": "📂 Recuperando hilos conversacionales históricos..."}
-        history_msgs = self.db_messages.get_history(conversation_id, limit=MAX_HISTORY_TURNS * 2, username=username)
+        history_msgs = []
+        try:
+            history_msgs = self.db_messages.get_history(
+                conversation_id, limit=MAX_HISTORY_TURNS * 2, username=username
+            )
+        except Exception as err:
+            logger.warning(
+                "pipeline[history] lectura fallida, continuando sin memoria | conv=%s | %s",
+                conversation_id,
+                err,
+            )
         history_msgs = self._filter_untrusted_context(
             history_msgs,
             lambda msg: msg.get("content", ""),
@@ -245,7 +297,8 @@ class RAGEngine:
         chat_history = "\n".join([f"{msg['role']}: {msg['content']}" for msg in history_msgs])
 
         # 2a. Búsqueda directa en inventario SQLite (fuente autoritativa del panel admin)
-        yield {"type": "phase", "content": "📦 Consultando inventario estructurado..."}
+        logger.debug("pipeline[inventario_sqlite] inicio búsqueda directa | conv=%s", conversation_id)
+        yield {"type": "phase", "content": "📦 Analizando la base de conocimientos..."}
         context = ""
         relevant_docs = []
         inventory_results = self._search_inventory_direct(question)
@@ -266,7 +319,7 @@ class RAGEngine:
         if not fast_catalog_path and not self._has_sku_in_question(question):
             attribute_search_info = self._detect_attribute_search(question, chat_history)
             if attribute_search_info:
-                yield {"type": "phase", "content": f"🎯 Ejecutando búsqueda de atributos: {attribute_search_info['type']}..."}
+                yield {"type": "phase", "content": "🎯 Analizando características del producto..."}
                 attribute_results = self._execute_attribute_search(attribute_search_info)
                 if attribute_results:
                     attribute_results = self._filter_untrusted_context(
@@ -282,7 +335,8 @@ class RAGEngine:
 
         # 2c. Búsqueda vectorial — respaldo cuando SQLite no encontró coincidencias
         if not fast_catalog_path:
-            yield {"type": "phase", "content": "🔍 Consultando Base de Datos Vectorial ChromaDB..."}
+            logger.debug("pipeline[chromadb] iniciando recuperación vectorial | conv=%s | k=%s", conversation_id, RETRIEVAL_TOP_K)
+            yield {"type": "phase", "content": "🔍 Buscando información relevante..."}
             retrieval_threshold = min(RETRIEVAL_SIMILARITY_THRESHOLD, 0.1)
             retrieved_docs = self._safe_vector_retrieve(
                 question, k=RETRIEVAL_TOP_K, threshold=retrieval_threshold
@@ -297,9 +351,10 @@ class RAGEngine:
                 context = f"{context}\n\n---\n\n{vector_context}" if context else vector_context
                 relevant_docs = self._merge_docs_dedup(relevant_docs, retrieved_docs)
 
-        # 2d. Excel — respaldo cuando no hubo hit rápido en inventario
+        # 2d. Fuentes de datos adicionales — respaldo cuando no hubo hit rápido en inventario
         if not fast_catalog_path:
-            yield {"type": "phase", "content": "📊 Consultando tablas de Excel importadas..."}
+            logger.debug("pipeline[excel_rows] consultando filas Excel en SQLite | conv=%s", conversation_id)
+            yield {"type": "phase", "content": "📊 Consultando fuentes de datos adicionales..."}
             excel_rows = self.db_messages.query_excel_rows(question, limit=5)
             excel_rows = self._filter_untrusted_context(
                 excel_rows,
@@ -341,12 +396,13 @@ class RAGEngine:
             question=escape_untrusted_prompt_data(question, max_length=5000)
         )
 
-        self.db_messages.save_message(conversation_id, "user", question, username=username)
+        self._persist_user_message(conversation_id, question, username)
 
         # 4. Inferencia — una sola pasada al LLM; tools solo si la pregunta lo requiere
         try:
             if self._may_need_tools(question):
-                yield {"type": "phase", "content": "🤖 Evaluando ejecuciones lógicas en el LLM..."}
+                logger.debug("pipeline[tools] invocando bind_tools (Ollama) | conv=%s", conversation_id)
+                yield {"type": "phase", "content": "🤖 Procesando consulta..."}
                 response = self.llm.bind_tools(OLLAMA_TOOLS_DEFINITIONS).invoke(messages_ollama)
                 tool_calls = getattr(response, "tool_calls", None) or []
 
@@ -357,22 +413,25 @@ class RAGEngine:
                         func_name = tool.get("name") or tool.get("function", {}).get("name")
                         arguments = tool.get("args") or tool.get("function", {}).get("arguments", {}) or {}
 
-                    yield {"type": "phase", "content": f"⚙️ Ejecutando acción local: {func_name}..."}
+                    yield {"type": "phase", "content": "⚙️ Consultando información relevante..."}
 
                     try:
                         if func_name in TOOLS_MAPPING:
+                            logger.debug("pipeline[tool_exec] func=%s args=%s | conv=%s", func_name, arguments, conversation_id)
                             result_str = TOOLS_MAPPING[func_name](**arguments)
+                            logger.debug("pipeline[tool_result] func=%s result=%s | conv=%s", func_name, result_str, conversation_id)
                             messages_ollama.append({'role': 'assistant', 'content': f"Ejecutando {func_name}"})
                             messages_ollama.append({'role': 'user', 'content': f"[RESULTADO]: {result_str}"})
                             tools_executed_log.append({"name": func_name, "params": arguments, "status": "SUCCESS"})
                     except Exception as err:
+                        logger.warning("pipeline[tool_error] func=%s | conv=%s | %s", func_name, conversation_id, err)
                         tools_executed_log.append({"name": func_name, "params": arguments, "status": "ERROR", "detail": str(err)})
 
             yield {"type": "phase", "content": "✍️ Transmitiendo respuesta en streaming..."}
             try:
                 stream = self.llm.stream(messages_ollama)
             except Exception as e:
-                print(f"--- ERROR EN RAG ENGINE: {e} ---")
+                logger.error("Error al iniciar stream LLM: %s", e)
                 raise
 
             ttft_captured = False
@@ -400,12 +459,22 @@ class RAGEngine:
             # persistirla o devolverla al cliente.
             safe_response, output_was_leaked = sanitize_llm_output(full_response)
 
-            self.db_messages.save_message(conversation_id, "assistant", safe_response, username=username)
-            self.db_messages.registrar_metricas_auditoria(
-                conversation_id, question, safe_response, ttft_ms, total_latency_ms, token_count,
-                output_was_leaked, tools_executed_log, username=username
+            self._persist_assistant_response(
+                conversation_id,
+                question,
+                safe_response,
+                ttft_ms,
+                total_latency_ms,
+                token_count,
+                output_was_leaked,
+                tools_executed_log,
+                username,
             )
 
+            logger.debug(
+                "pipeline[metrics] ttft=%.1fms total=%.1fms tokens=%d leaked=%s | conv=%s",
+                ttft_ms, total_latency_ms, token_count, output_was_leaked, conversation_id,
+            )
             if output_was_leaked:
                 yield {"type": "final", "content": safe_response}
             else:
@@ -418,17 +487,22 @@ class RAGEngine:
             if relevant_docs:
                 fallback = self._build_fallback_response(question, relevant_docs)
                 latency_ms = (time.time() - start_time) * 1000.0
-                self.db_messages.save_message(conversation_id, "assistant", fallback, username=username)
-                self.db_messages.registrar_metricas_auditoria(
-                    conversation_id, question, fallback, 0.0, latency_ms, 0, False,
+                self._persist_assistant_response(
+                    conversation_id,
+                    question,
+                    fallback,
+                    0.0,
+                    latency_ms,
+                    0,
+                    False,
                     [{"status": "OLLAMA_UNAVAILABLE", "detail": str(global_err)}],
-                    username=username,
+                    username,
                 )
                 yield {"type": "final", "content": fallback}
                 yield {"type": "sources", "content": relevant_docs}
                 yield {"type": "latency", "content": latency_ms}
                 return
-            print(f"--- ERROR EN RAG ENGINE: {global_err} ---")
+            logger.error("Error en RAG engine (inferencia): %s", global_err)
             raise
 
     def _safe_vector_retrieve(self, question: str, k: int = None, threshold: float = None) -> list:

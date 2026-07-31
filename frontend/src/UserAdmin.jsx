@@ -7,26 +7,33 @@ const tw = {
     secondary: 'rounded-lg border border-[#334155] px-3 py-1.5 text-xs font-semibold text-[#94a3b8] hover:border-[#38bdf8] disabled:opacity-50',
     danger:    'rounded-lg bg-red-700 px-3 py-1.5 text-xs font-semibold text-white hover:bg-red-600 disabled:opacity-50',
     warning:   'rounded-lg bg-amber-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-amber-500 disabled:opacity-50',
+    privileged:'rounded-lg bg-red-900 px-3 py-1.5 text-xs font-semibold text-white hover:bg-red-800 disabled:opacity-50 border border-red-600',
   },
   input: 'w-full bg-[#0f172a] text-white border border-[#334155] rounded-lg px-3 py-2 text-sm focus:outline-none focus:border-[#38bdf8]',
   select: 'bg-[#0f172a] text-white border border-[#334155] rounded-lg px-3 py-2 text-sm focus:outline-none focus:border-[#38bdf8]',
   label: 'block text-[11px] text-[#64748b] mb-1 uppercase tracking-wide',
 };
 
-const EMPTY_FORM = { username: '', password: '', role: 'user', email: '' };
+const EMPTY_FORM = { username: '', password: '', email: '' };
+const EMPTY_ADMIN_FORM = { username: '', password: '', email: '', current_admin_password: '' };
 
 export default function UserAdmin({ currentAdminUsername, onLogout }) {
   const [users, setUsers]           = useState([]);
   const [loading, setLoading]       = useState(false);
   const [status, setStatus]         = useState('');
   const [form, setForm]             = useState(EMPTY_FORM);
+  const [adminForm, setAdminForm]   = useState(EMPTY_ADMIN_FORM);
+  const [showAdminForm, setShowAdminForm] = useState(false);
   const [formError, setFormError]   = useState('');
+  const [adminFormError, setAdminFormError] = useState('');
   const [submitting, setSubmitting] = useState(false);
+  const [adminSubmitting, setAdminSubmitting] = useState(false);
 
   // { username, mode: 'role'|'password', value }
   const [editing, setEditing]       = useState(null);
   const [editValue, setEditValue]   = useState('');
   const [editRole, setEditRole]     = useState('user');
+  const [reauthPassword, setReauthPassword] = useState('');
   const [editLoading, setEditLoading] = useState(false);
 
   const [confirmDelete, setConfirmDelete] = useState(null);
@@ -52,7 +59,7 @@ export default function UserAdmin({ currentAdminUsername, onLogout }) {
 
   useEffect(() => { fetchUsers(); }, []);
 
-  // --- Crear usuario ---
+  // --- Crear usuario estándar (rol user) ---
   const handleCreate = async (e) => {
     e.preventDefault();
     setFormError('');
@@ -68,7 +75,6 @@ export default function UserAdmin({ currentAdminUsername, onLogout }) {
         body: JSON.stringify({
           username: form.username.trim().toLowerCase(),
           password: form.password,
-          role: form.role,
           email: form.email.trim() || null,
         }),
       });
@@ -87,28 +93,90 @@ export default function UserAdmin({ currentAdminUsername, onLogout }) {
     }
   };
 
+  // --- Crear administrador (flujo privilegiado) ---
+  const handleCreateAdmin = async (e) => {
+    e.preventDefault();
+    setAdminFormError('');
+    if (!adminForm.username.trim() || !adminForm.password.trim() || !adminForm.current_admin_password.trim()) {
+      setAdminFormError('Usuario, contraseña y su contraseña de administrador son obligatorios.');
+      return;
+    }
+    setAdminSubmitting(true);
+    try {
+      const res = await apiFetch('/admin/system/users', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          username: adminForm.username.trim().toLowerCase(),
+          password: adminForm.password,
+          email: adminForm.email.trim() || null,
+          current_admin_password: adminForm.current_admin_password,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        setAdminFormError(data.detail || 'Error al crear administrador.');
+      } else {
+        setAdminForm(EMPTY_ADMIN_FORM);
+        setShowAdminForm(false);
+        flash('✅ Administrador creado correctamente.');
+        fetchUsers();
+      }
+    } catch {
+      setAdminFormError('Error de conexión.');
+    } finally {
+      setAdminSubmitting(false);
+    }
+  };
+
   // --- Cambiar rol ---
   const startEditRole = (user) => {
     setEditing({ username: user.username, mode: 'role' });
     setEditRole(user.role);
+    setReauthPassword('');
   };
 
   const handleRoleChange = async () => {
     if (!editing) return;
     setEditLoading(true);
     try {
-      const res = await apiFetch('/user/role', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-        body: new URLSearchParams({ target_username: editing.username, new_role: editRole }),
-      });
-      const data = await res.json();
-      if (!res.ok) {
-        flash(`❌ ${data.detail || 'Error al cambiar rol.'}`);
+      if (editRole === 'admin') {
+        if (!reauthPassword.trim()) {
+          flash('❌ Se requiere su contraseña de administrador para promover.');
+          setEditLoading(false);
+          return;
+        }
+        const res = await apiFetch('/admin/roles/promote', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            target_username: editing.username,
+            current_admin_password: reauthPassword,
+          }),
+        });
+        const data = await res.json();
+        if (!res.ok) {
+          flash(`❌ ${data.detail || 'Error al promover.'}`);
+        } else {
+          flash(`✅ ${editing.username} promovido a administrador.`);
+          setEditing(null);
+          setReauthPassword('');
+          fetchUsers();
+        }
       } else {
-        flash(`✅ Rol de ${editing.username} → ${editRole}`);
-        setEditing(null);
-        fetchUsers();
+        const res = await apiFetch('/user/role', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+          body: new URLSearchParams({ target_username: editing.username, new_role: editRole }),
+        });
+        const data = await res.json();
+        if (!res.ok) {
+          flash(`❌ ${data.detail || 'Error al cambiar rol.'}`);
+        } else {
+          flash(`✅ Rol de ${editing.username} → ${editRole}`);
+          setEditing(null);
+          fetchUsers();
+        }
       }
     } catch {
       flash('❌ Error de conexión.');
@@ -165,7 +233,7 @@ export default function UserAdmin({ currentAdminUsername, onLogout }) {
     }
   };
 
-  const cancelEdit = () => { setEditing(null); setEditValue(''); };
+  const cancelEdit = () => { setEditing(null); setEditValue(''); setReauthPassword(''); };
 
   return (
     <div className="space-y-6">
@@ -179,7 +247,7 @@ export default function UserAdmin({ currentAdminUsername, onLogout }) {
         </div>
       )}
 
-      {/* CREAR USUARIO */}
+      {/* CREAR USUARIO ESTÁNDAR */}
       <div className="rounded-2xl border border-[#1e293b] bg-[#111827] p-4 sm:p-5">
         <h3 className="font-semibold text-[#38bdf8] mb-4 text-sm">➕ Crear usuario</h3>
         <form onSubmit={handleCreate} className="space-y-3">
@@ -205,7 +273,7 @@ export default function UserAdmin({ currentAdminUsername, onLogout }) {
                 autoComplete="new-password"
               />
             </div>
-            <div>
+            <div className="sm:col-span-2">
               <label className={tw.label}>Email (opcional)</label>
               <input
                 type="email"
@@ -215,23 +283,81 @@ export default function UserAdmin({ currentAdminUsername, onLogout }) {
                 onChange={e => setForm(p => ({ ...p, email: e.target.value }))}
               />
             </div>
-            <div>
-              <label className={tw.label}>Rol</label>
-              <select
-                className={`${tw.select} w-full`}
-                value={form.role}
-                onChange={e => setForm(p => ({ ...p, role: e.target.value }))}
-              >
-                <option value="user">Usuario (solo chat)</option>
-                <option value="admin">Administrador</option>
-              </select>
-            </div>
           </div>
           {formError && <p className="text-xs text-red-400">{formError}</p>}
           <button type="submit" className={tw.btn.primary} disabled={submitting}>
-            {submitting ? '⏳ Creando...' : '✓ Crear usuario'}
+            {submitting ? '⏳ Creando...' : '✓ Crear usuario (rol: user)'}
           </button>
         </form>
+      </div>
+
+      {/* CREAR ADMINISTRADOR — FLUJO PRIVILEGIADO */}
+      <div className="rounded-2xl border border-red-900/50 bg-[#111827] p-4 sm:p-5">
+        <div className="flex items-center justify-between mb-4">
+          <h3 className="font-semibold text-red-400 text-sm">🔒 Crear administrador (flujo privilegiado)</h3>
+          <button
+            type="button"
+            className={tw.btn.secondary}
+            onClick={() => { setShowAdminForm(v => !v); setAdminFormError(''); }}
+          >
+            {showAdminForm ? 'Ocultar' : 'Mostrar'}
+          </button>
+        </div>
+        {showAdminForm && (
+          <form onSubmit={handleCreateAdmin} className="space-y-3">
+            <p className="text-xs text-[#64748b]">
+              Requiere re-autenticación con su contraseña de administrador actual.
+            </p>
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <div>
+                <label className={tw.label}>Usuario admin *</label>
+                <input
+                  className={tw.input}
+                  placeholder="nuevo_admin"
+                  value={adminForm.username}
+                  onChange={e => setAdminForm(p => ({ ...p, username: e.target.value }))}
+                  autoComplete="off"
+                />
+              </div>
+              <div>
+                <label className={tw.label}>Contraseña * (mín. 8 chars)</label>
+                <input
+                  type="password"
+                  className={tw.input}
+                  placeholder="••••••••"
+                  value={adminForm.password}
+                  onChange={e => setAdminForm(p => ({ ...p, password: e.target.value }))}
+                  autoComplete="new-password"
+                />
+              </div>
+              <div>
+                <label className={tw.label}>Email (opcional)</label>
+                <input
+                  type="email"
+                  className={tw.input}
+                  placeholder="admin@ejemplo.com"
+                  value={adminForm.email}
+                  onChange={e => setAdminForm(p => ({ ...p, email: e.target.value }))}
+                />
+              </div>
+              <div>
+                <label className={tw.label}>Su contraseña de admin *</label>
+                <input
+                  type="password"
+                  className={tw.input}
+                  placeholder="Re-autenticación requerida"
+                  value={adminForm.current_admin_password}
+                  onChange={e => setAdminForm(p => ({ ...p, current_admin_password: e.target.value }))}
+                  autoComplete="current-password"
+                />
+              </div>
+            </div>
+            {adminFormError && <p className="text-xs text-red-400">{adminFormError}</p>}
+            <button type="submit" className={tw.btn.privileged} disabled={adminSubmitting}>
+              {adminSubmitting ? '⏳ Creando admin...' : '🔐 Crear administrador'}
+            </button>
+          </form>
+        )}
       </div>
 
       {/* LISTA DE USUARIOS */}
@@ -296,7 +422,7 @@ export default function UserAdmin({ currentAdminUsername, onLogout }) {
 
                 {/* Panel inline: cambio de rol */}
                 {editing?.username === user.username && editing.mode === 'role' && (
-                  <div className="mt-1 ml-4 flex items-center gap-2 bg-[#0b1120] border border-[#334155] rounded-xl px-3 py-2">
+                  <div className="mt-1 ml-4 flex flex-wrap items-center gap-2 bg-[#0b1120] border border-[#334155] rounded-xl px-3 py-2">
                     <select
                       className={tw.select}
                       value={editRole}
@@ -305,6 +431,16 @@ export default function UserAdmin({ currentAdminUsername, onLogout }) {
                       <option value="user">Usuario (solo chat)</option>
                       <option value="admin">Administrador</option>
                     </select>
+                    {editRole === 'admin' && (
+                      <input
+                        type="password"
+                        className={`${tw.input} max-w-xs`}
+                        placeholder="Su contraseña de admin *"
+                        value={reauthPassword}
+                        onChange={e => setReauthPassword(e.target.value)}
+                        autoComplete="current-password"
+                      />
+                    )}
                     <button className={tw.btn.primary} onClick={handleRoleChange} disabled={editLoading}>
                       {editLoading ? '⏳' : '✓ Guardar'}
                     </button>
@@ -349,6 +485,7 @@ export default function UserAdmin({ currentAdminUsername, onLogout }) {
         <span className="text-amber-400 font-semibold">ℹ Permisos:</span>{' '}
         Los usuarios con rol <span className="text-blue-300">usuario</span> solo pueden acceder al chat de consultas de inventario.
         Los <span className="text-red-300">administradores</span> tienen acceso al panel completo.
+        La creación o promoción a administrador requiere re-autenticación.
       </div>
     </div>
   );

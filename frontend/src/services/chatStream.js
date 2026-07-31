@@ -4,7 +4,7 @@ import { apiUrl } from './apiClient';
  * Consume POST /api/chat/stream (SSE) y devuelve callbacks por tipo de evento.
  * Mantiene la conexión activa para evitar timeout 524 de Cloudflare Tunnel.
  */
-export async function consumeChatStream(body, { signal, onPhase, onToken, onFinal, onSources } = {}) {
+export async function consumeChatStream(body, { signal, onPhase, onToken, onFinal, onSources, onMeta, onDone, onError } = {}) {
   const res = await fetch(apiUrl('/chat/stream'), {
     method: 'POST',
     credentials: 'include',
@@ -17,13 +17,22 @@ export async function consumeChatStream(body, { signal, onPhase, onToken, onFina
     let detail = '';
     try {
       const payload = await res.json();
-      detail = payload.detail || payload.message || '';
+      detail = payload.message || payload.detail || '';
+      if (typeof detail !== 'string' && payload.error === 'invalid_conversation_id_format') {
+        detail = payload.message || 'Identificador de conversación inválido.';
+      }
     } catch {
       detail = '';
     }
     const err = new Error(typeof detail === 'string' ? detail : 'Chat stream failed');
     err.status = res.status;
+    err.payload = detail;
     throw err;
+  }
+
+  const headerConversationId = res.headers.get('X-Conversation-Id');
+  if (headerConversationId && onMeta) {
+    onMeta({ conversation_id: headerConversationId });
   }
 
   const reader = res.body?.getReader();
@@ -56,10 +65,12 @@ export async function consumeChatStream(body, { signal, onPhase, onToken, onFina
       if (chunk.type === 'token' && onToken) onToken(chunk.content || '');
       if (chunk.type === 'final' && onFinal) onFinal(chunk.content || '');
       if (chunk.type === 'sources' && onSources) onSources(chunk.content || []);
+      if (chunk.type === 'meta' && onMeta) onMeta(chunk.content || {});
+      if (chunk.type === 'done' && onDone) onDone(chunk.content || '');
       if (chunk.type === 'error') {
-        const err = new Error(chunk.content || 'Error en el stream de chat.');
-        err.status = 500;
-        throw err;
+        const message = chunk.content?.message || chunk.content || 'Error en el stream de chat.';
+        if (onError) onError(message);
+        else if (onFinal) onFinal(message);
       }
     }
   }

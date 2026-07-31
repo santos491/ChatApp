@@ -315,3 +315,39 @@ def hash_identifier(value: str) -> str:
     """Hashea identificadores (ej. IP) antes de usarlos como claves en logs, para no
     almacenar PII en texto plano en memoria/logs más de lo necesario."""
     return hashlib.sha256(value.encode("utf-8")).hexdigest()[:16]
+
+
+# ---------------------------------------------------------------------------
+# Enmascaramiento de PII en respuestas de auditoría administrativa
+# ---------------------------------------------------------------------------
+
+_PII_EMAIL_RE = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
+_PII_PHONE_RE = re.compile(
+    r"(?<!\d)(?:\+?\d{1,3}[-.\s]?)?(?:\(?\d{2,4}\)?[-.\s]?)?\d{3,4}[-.\s]?\d{3,4}(?!\d)"
+)
+_PII_CREDIT_CARD_RE = re.compile(r"\b(?:\d{4}[- ]?){3}\d{4}\b")
+_PII_SSN_RE = re.compile(r"\b\d{3}-\d{2}-\d{4}\b")
+_PII_CREDENTIAL_RE = re.compile(
+    r"(?i)(password|contraseña|contrasena|clave|passwd|pwd|token|secret|api[_-]?key)"
+    r"[\s:=]+[^\s,;]{4,}"
+)
+
+
+def mask_pii_in_text(text: str) -> str:
+    """Enmascara datos personales sensibles en texto plano."""
+    if not text:
+        return text
+    masked = _PII_EMAIL_RE.sub("[correo oculto]", text)
+    masked = _PII_CREDIT_CARD_RE.sub("[dato financiero oculto]", masked)
+    masked = _PII_SSN_RE.sub("[identificador oculto]", masked)
+    masked = _PII_PHONE_RE.sub("[teléfono oculto]", masked)
+    masked = _PII_CREDENTIAL_RE.sub(r"\1=[credencial oculta]", masked)
+    return masked
+
+
+def mask_pii_in_messages(messages: list) -> list:
+    """Aplica enmascaramiento PII a una lista de mensajes {role, content}."""
+    return [
+        {"role": msg.get("role"), "content": mask_pii_in_text(msg.get("content", ""))}
+        for msg in (messages or [])
+    ]

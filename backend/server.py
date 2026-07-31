@@ -13,10 +13,11 @@ import logging
 import smtplib
 import asyncio
 import time
+from dataclasses import dataclass
 from email.message import EmailMessage
 from typing import List, Optional
 from datetime import datetime, timedelta, timezone
-from fastapi import FastAPI, HTTPException, UploadFile, File, Form, Depends
+from fastapi import BackgroundTasks, FastAPI, HTTPException, UploadFile, File, Form, Depends, Query
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.middleware.trustedhost import TrustedHostMiddleware
@@ -27,6 +28,12 @@ from starlette.responses import Response
 from slowapi import Limiter
 from slowapi.util import get_remote_address
 from slowapi.errors import RateLimitExceeded
+from slowapi.middleware import SlowAPIMiddleware
+from rate_limiting import (
+    build_rate_limit_headers,
+    build_rate_limit_payload,
+    log_rate_limit_abuse,
+)
 from pydantic import BaseModel, Field, validator
 import httpx
 import requests
@@ -36,8 +43,20 @@ from config import (
 )
 from security import (
     detect_prompt_injection, sanitize_llm_output, SAFE_REFUSAL_MESSAGE,
-    AttemptTracker, hash_identifier, escape_untrusted_prompt_data
+    AttemptTracker, hash_identifier, escape_untrusted_prompt_data,
+    mask_pii_in_messages, mask_pii_in_text,
 )
+from security_audit import (
+    SECURITY_EVENT_ADMIN_CREATED,
+    SECURITY_EVENT_ADMIN_DELETED,
+    SECURITY_EVENT_ADMIN_PASSWORD_RESET,
+    SECURITY_EVENT_ADMIN_PROMOTION_BLOCKED,
+    SECURITY_EVENT_ADMIN_ROLE_PROMOTED,
+    STATUS_FAILURE,
+    STATUS_SUCCESS,
+    log_security_event,
+)
+from privileged_admin import authorize_privileged_admin_operation
 import auth as auth_module
 from auth import (
     require_auth,
@@ -279,38 +298,61 @@ def _rate_limit_headers(status: dict) -> dict:
     }
 
 
-def _raise_auth_rate_limit(tracker: AttemptTracker, *keys: str, scope: str = "auth") -> None:
+def _raise_auth_rate_limit(
+    tracker: AttemptTracker,
+    request: Request,
+    *keys: str,
+    scope: str = "auth",
+) -> None:
     """HTTP 429 con cabeceras estándar y payload informativo (M-01)."""
     statuses = [tracker.get_status(key) for key in keys]
     retry_after = max(s["retry_after"] for s in statuses)
     status = max(statuses, key=lambda s: s["failed_count"])
+    client_ip = _get_client_ip(request)
+    log_rate_limit_abuse(
+        rag_engine.db_messages,
+        request=request,
+        scope=scope,
+        client_ip=client_ip,
+        detail=f"keys={','.join(keys)}",
+    )
     raise HTTPException(
         status_code=429,
-        detail={
-            "detail": "Demasiados intentos. Intenta más tarde.",
-            "message": _format_retry_message(retry_after),
-            "retry_after_seconds": retry_after,
-            "scope": scope,
-        },
-        headers=_rate_limit_headers({**status, "retry_after": retry_after}),
+        detail=build_rate_limit_payload(retry_after, scope=scope),
+        headers=build_rate_limit_headers(
+            retry_after_seconds=retry_after,
+            limit=status["limit"],
+            remaining=0,
+            reset=status["reset"],
+        ),
     )
 
 
 def rate_limit_exceeded_handler(request: Request, exc: RateLimitExceeded):
-    """429 de slowapi con cabeceras informativas."""
+    """429 de slowapi con cabeceras informativas y alerta de abuso."""
     retry_after = int(getattr(exc, "retry_after", None) or 60)
-    payload = {
-        "detail": "Demasiadas solicitudes. Intenta más tarde.",
-        "message": _format_retry_message(retry_after),
-        "retry_after_seconds": retry_after,
-        "scope": "api",
-    }
-    headers = {
-        "Retry-After": str(retry_after),
-        "X-RateLimit-Limit": str(getattr(exc, "limit", "unknown")),
-        "X-RateLimit-Remaining": "0",
-        "X-RateLimit-Reset": str(int(datetime.now(timezone.utc).timestamp()) + retry_after),
-    }
+    scope = "api"
+    if request.url.path in _LOGIN_PATHS:
+        scope = "login"
+    elif request.url.path in ("/api/chat/stream", "/api/chat"):
+        scope = "chat"
+    elif request.url.path.startswith("/api/admin/") or request.url.path.startswith("/api/users"):
+        scope = "admin"
+
+    user = get_authenticated_user(request)
+    log_rate_limit_abuse(
+        rag_engine.db_messages,
+        request=request,
+        scope=scope,
+        client_ip=_get_client_ip(request),
+        actor_username=user.get("username") if user else None,
+        actor_user_id=user.get("id") if user else None,
+    )
+    payload = build_rate_limit_payload(retry_after, scope=scope)
+    headers = build_rate_limit_headers(
+        retry_after_seconds=retry_after,
+        limit=getattr(exc, "limit", "unknown"),
+    )
     return JSONResponse(status_code=429, content=payload, headers=headers)
 
 app.add_exception_handler(RateLimitExceeded, rate_limit_exceeded_handler)
@@ -354,12 +396,10 @@ async def validation_exception_handler(request: Request, exc: RequestValidationE
 async def http_exception_handler(request: Request, exc: HTTPException):
     """Evita exponer nombres de recursos, reglas internas o causas de autorización."""
     if exc.status_code == 429:
-        content = exc.detail if isinstance(exc.detail, dict) else {
-            "detail": "Demasiadas solicitudes. Intenta más tarde.",
-            "message": _format_retry_message(int(exc.headers.get("Retry-After", "60")) if exc.headers else 60),
-            "retry_after_seconds": int(exc.headers.get("Retry-After", "60")) if exc.headers else 60,
-            "scope": "api",
-        }
+        content = exc.detail if isinstance(exc.detail, dict) and exc.detail.get("error") == "too_many_requests" else build_rate_limit_payload(
+            int(exc.headers.get("Retry-After", "60")) if exc.headers else 60,
+            scope="api",
+        )
         return JSONResponse(
             status_code=429,
             content=content,
@@ -377,6 +417,12 @@ async def http_exception_handler(request: Request, exc: HTTPException):
     }
     if exc.status_code >= 500:
         logger.error("HTTP %s en %s", exc.status_code, request.url.path)
+    if isinstance(exc.detail, dict) and exc.detail.get("error") in (
+        "registration_disabled",
+        "invalid_conversation_id_format",
+        "conversation_not_found",
+    ):
+        return JSONResponse(status_code=exc.status_code, content=exc.detail)
     if (
         request.url.path in ("/api/register", "/api/auth/register")
         and exc.status_code == 400
@@ -432,18 +478,21 @@ TEMP_DIR = os.getenv("TEMP_UPLOAD_DIR", "./temp_uploads")
 os.makedirs(TEMP_DIR, exist_ok=True)
 
 # --- RATE LIMITING ROBUSTO (CWE-770 / M-01) ---
-# Trackers progresivos por IP+usuario. auth_limiter (slowapi) solo protege contra floods.
+# Login: máx. LOGIN_SOFT_LIMIT fallos por LOGIN_WINDOW_MINUTES → HTTP 429.
 LOGIN_SOFT_LIMIT = int(os.getenv("LOGIN_SOFT_LIMIT", "5"))
-LOGIN_MEDIUM_LIMIT = int(os.getenv("LOGIN_MEDIUM_LIMIT", "10"))
-LOGIN_HARD_LOCKOUT_MINUTES = float(os.getenv("LOGIN_HARD_LOCKOUT_MINUTES", "20"))
-REGISTER_SOFT_LIMIT = int(os.getenv("REGISTER_SOFT_LIMIT", "5"))
-REGISTER_MEDIUM_LIMIT = int(os.getenv("REGISTER_MEDIUM_LIMIT", "8"))
+LOGIN_LOCKOUT_MINUTES = float(os.getenv("LOGIN_LOCKOUT_MINUTES", "1"))
+LOGIN_WINDOW_MINUTES = float(os.getenv("LOGIN_WINDOW_MINUTES", "1"))
+CHAT_RATE_LIMIT = os.getenv("CHAT_RATE_LIMIT", "15/minute")
+CHAT_STREAM_RATE_LIMIT = os.getenv("CHAT_STREAM_RATE_LIMIT", "15/minute")
+ADMIN_RATE_LIMIT = os.getenv("ADMIN_RATE_LIMIT", "30/minute")
+REGISTER_SOFT_LIMIT = int(os.getenv("REGISTER_SOFT_LIMIT", "3"))
+REGISTER_MEDIUM_LIMIT = int(os.getenv("REGISTER_MEDIUM_LIMIT", "5"))
+REGISTER_ENDPOINT_LIMIT = os.getenv("REGISTER_ENDPOINT_LIMIT", "3/hour")
 LOGIN_ATTEMPT_TRACKER = AttemptTracker(
-    soft_limit=LOGIN_SOFT_LIMIT,
-    medium_limit=LOGIN_MEDIUM_LIMIT,
-    hard_lockout_minutes=LOGIN_HARD_LOCKOUT_MINUTES,
-    window_minutes=float(os.getenv("LOGIN_WINDOW_MINUTES", "30")),
-    progressive=True,
+    max_attempts=LOGIN_SOFT_LIMIT,
+    base_lockout_minutes=LOGIN_LOCKOUT_MINUTES,
+    window_minutes=LOGIN_WINDOW_MINUTES,
+    progressive=False,
 )
 REGISTER_ATTEMPT_TRACKER = AttemptTracker(
     soft_limit=REGISTER_SOFT_LIMIT,
@@ -454,6 +503,21 @@ REGISTER_ATTEMPT_TRACKER = AttemptTracker(
 )
 ALLOW_PUBLIC_REGISTRATION = os.getenv("ALLOW_PUBLIC_REGISTRATION", "false").lower() == "true"
 ALLOW_BOOTSTRAP_REGISTRATION = os.getenv("ALLOW_BOOTSTRAP_REGISTRATION", "false").lower() == "true"
+REGISTRATION_DISABLED_BODY = {
+    "error": "registration_disabled",
+    "message": "El registro público de cuentas está deshabilitado.",
+}
+
+# Admin creation guard: creating accounts with role=admin requires either
+# ALLOW_ADMIN_CREATION=true OR a matching SUPER_ADMIN_CREATION_KEY header
+# (X-Super-Admin-Key). Both default to disabled/empty.
+ALLOW_ADMIN_CREATION = os.getenv("ALLOW_ADMIN_CREATION", "false").lower() == "true"
+SUPER_ADMIN_CREATION_KEY = os.getenv("SUPER_ADMIN_CREATION_KEY", "").strip()
+
+# Acceso administrativo a conversaciones de terceros — requiere justificación explícita.
+ALLOW_ADMIN_CONVERSATION_AUDIT = os.getenv("ALLOW_ADMIN_CONVERSATION_AUDIT", "true").lower() == "true"
+# Solo perfiles con permiso explícito ven PII sin enmascarar en respuestas de auditoría.
+ALLOW_PII_UNMASKED_AUDIT = os.getenv("ALLOW_PII_UNMASKED_AUDIT", "false").lower() == "true"
 
 # Solo confiar en X-Forwarded-For si el despliegue está detrás de un proxy conocido
 # (Cloudflare Tunnel, nginx, etc.) que sobrescribe ese header; de lo contrario un
@@ -494,15 +558,33 @@ def _auth_login_key(client_ip: str, username: str) -> tuple[str, str]:
     return f"{client_ip}:{normalized}", f"user:{hash_identifier(normalized)}"
 
 
-# Rate limiters desacoplados: auth_limiter (login/registro) vs limiter (API general).
+def _user_id_from_request(request: Request) -> Optional[str]:
+    user = get_authenticated_user(request)
+    return user.get("id") if user else None
+
+
+def _composite_ip_user_key(request: Request) -> str:
+    ip = _get_client_ip(request)
+    user_id = _user_id_from_request(request)
+    if user_id:
+        return f"{ip}:user:{user_id}"
+    return f"{ip}:anon"
+
+
+def _admin_rate_limit_key(request: Request) -> str:
+    """Clave compuesta para rutas administrativas sensibles."""
+    ip = _get_client_ip(request)
+    user = get_authenticated_user(request)
+    if user:
+        return f"admin:{ip}:user:{user['id']}"
+    return f"admin:{ip}:anon"
+
+
+# Rate limiter centralizado — Redis (RATE_LIMIT_STORAGE_URI) o memoria.
 _RATE_LIMIT_STORAGE = os.getenv("RATE_LIMIT_STORAGE_URI", "memory://")
-auth_limiter = Limiter(key_func=_get_client_ip, storage_uri=_RATE_LIMIT_STORAGE)
-limiter = Limiter(
-    key_func=lambda request: _user_rate_limit_key(request),
-    storage_uri=_RATE_LIMIT_STORAGE,
-)
-app.state.auth_limiter = auth_limiter
+limiter = Limiter(key_func=_composite_ip_user_key, storage_uri=_RATE_LIMIT_STORAGE)
 app.state.limiter = limiter
+app.add_middleware(SlowAPIMiddleware)
 
 # --- MODELOS DE CONTROL DE DATOS (Pydantic con VALIDACIÓN MEJORADA) ---
 class AuthRequest(BaseModel):
@@ -525,12 +607,10 @@ _PASSWORD_COMPLEXITY_RE = {
 
 class RegisterRequest(AuthRequest):
     """
-    Modelo específico para /api/register (MEDIA 4 - CWE-306):
-    - Exige contraseñas con mayor complejidad que el login (no rompe cuentas existentes).
-    - Incluye un campo "honeypot" oculto (website): los bots que autocompletan
-      formularios suelen rellenar campos ocultos; si llega no vacío, se rechaza
-      silenciosamente como si fuera un registro inválido.
+    Modelo canónico para POST /api/auth/register (alias legacy: /api/register).
+    MEDIA 4 (CWE-306): contraseña fuerte, honeypot, ALTCHA y rate limit progresivo.
     """
+    password: str = Field(..., min_length=12, max_length=255)
     website: Optional[str] = Field(default="", max_length=255)  # honeypot anti-bot
     email: str = Field(..., min_length=5, max_length=254)
     altcha: Optional[str] = Field(default=None, max_length=65536)
@@ -544,10 +624,20 @@ class RegisterRequest(AuthRequest):
 
     @validator("password")
     def password_complexity(cls, v):
-        categories_present = sum(1 for regex in _PASSWORD_COMPLEXITY_RE.values() if regex.search(v))
-        if categories_present < 3:
+        missing = [
+            label
+            for label, regex in (
+                ("mayúsculas", _PASSWORD_COMPLEXITY_RE["upper"]),
+                ("minúsculas", _PASSWORD_COMPLEXITY_RE["lower"]),
+                ("números", _PASSWORD_COMPLEXITY_RE["digit"]),
+                ("símbolos", _PASSWORD_COMPLEXITY_RE["special"]),
+            )
+            if not regex.search(v)
+        ]
+        if missing:
             raise ValueError(
-                "La contraseña debe incluir al menos 3 de: mayúsculas, minúsculas, números y símbolos."
+                "La contraseña debe tener al menos 12 caracteres e incluir "
+                "mayúsculas, minúsculas, números y símbolos."
             )
         return v
 
@@ -629,6 +719,42 @@ def _send_verification_email(recipient: str, code: str) -> None:
             smtp.login(username, password)
         smtp.send_message(message)
 
+
+def _smtp_configured() -> bool:
+    return bool((os.getenv("SMTP_HOST") or "").strip() and (os.getenv("SMTP_FROM") or "").strip())
+
+
+def _raise_registration_disabled() -> None:
+    raise HTTPException(status_code=403, detail=REGISTRATION_DISABLED_BODY)
+
+
+def _registration_allowed(request: Request) -> tuple[bool, bool]:
+    """
+    Determina si el registro está permitido para esta petición.
+    Retorna (permitido, is_bootstrap).
+    """
+    user_count = rag_engine.db_messages.count_users()
+    is_bootstrap = user_count == 0
+    if is_bootstrap:
+        if ALLOW_BOOTSTRAP_REGISTRATION or _verify_admin_token(request):
+            return True, True
+        return False, True
+    if ALLOW_PUBLIC_REGISTRATION or _verify_admin_token(request):
+        return True, False
+    return False, False
+
+
+def _send_verification_email_background(username: str, recipient: str, code: str) -> None:
+    """Envía el correo de verificación sin bloquear la respuesta HTTP."""
+    try:
+        _send_verification_email(recipient, code)
+    except Exception:
+        rag_engine.db_messages.delete_unverified_user(username)
+        logger.exception(
+            "Fallo al enviar verificación de email (usuario hash=%s)",
+            hash_identifier(username),
+        )
+
 # --- ENDPOINTS DE AUTENTICACIÓN (Conexión directa a tu SQLite) ---
 @app.get("/api/altcha-challenge")
 @limiter.limit("120/minute")
@@ -644,16 +770,28 @@ async def altcha_challenge_endpoint(request: Request):
         )
 
 
-async def _register_handler(request: Request, payload: RegisterRequest):
+async def _register_handler(
+    request: Request,
+    payload: RegisterRequest,
+    background_tasks: BackgroundTasks,
+):
     """
-    Registra al operador de soporte en la tabla de usuarios.
-    MEDIA 4 (CWE-306): registro endurecido con honeypot, CAPTCHA y rate limit progresivo
-    por IP+usuario/email (M-01), desacoplado del limiter general de la API.
+    Registro canónico en POST /api/auth/register (alias legacy: /api/register).
+    Por defecto deshabilitado (ALLOW_PUBLIC_REGISTRATION=false): responde 403 JSON
+    explícito sin depender de SMTP ni exponer 503.
     """
     client_ip = _get_client_ip(request)
+    allowed, is_bootstrap = _registration_allowed(request)
+    if not allowed:
+        _raise_registration_disabled()
+
     register_key = f"{client_ip}:{payload.username.strip().lower()}"
     email_key = f"email:{hash_identifier(payload.email)}"
     try:
+        altcha_ok, altcha_error = await verify_altcha(payload.altcha, client_ip)
+        if not altcha_ok:
+            raise HTTPException(status_code=400, detail=altcha_error)
+
         # Honeypot: los formularios reales nunca rellenan este campo oculto.
         if payload.website:
             logger.warning(f"Registro bloqueado por honeypot (posible bot) desde IP hash={hash_identifier(client_ip)}")
@@ -663,24 +801,11 @@ async def _register_handler(request: Request, payload: RegisterRequest):
             REGISTER_ATTEMPT_TRACKER.is_locked_out(register_key)
             or REGISTER_ATTEMPT_TRACKER.is_locked_out(email_key)
         ):
-            _raise_auth_rate_limit(REGISTER_ATTEMPT_TRACKER, register_key, email_key, scope="register")
+            _raise_auth_rate_limit(REGISTER_ATTEMPT_TRACKER, request, register_key, email_key, scope="register")
 
-        user_count = rag_engine.db_messages.count_users()
-        is_bootstrap = user_count == 0
-        if is_bootstrap and not ALLOW_BOOTSTRAP_REGISTRATION:
-            logger.warning(
-                "Registro bootstrap rechazado; use setup_admin.py o habilítelo explícitamente "
-                f"(IP hash={hash_identifier(client_ip)})"
-            )
-            raise HTTPException(status_code=403, detail="Acceso denegado.")
-
-        if not is_bootstrap and not ALLOW_PUBLIC_REGISTRATION:
-            if not _verify_admin_token(request):
-                logger.warning(
-                    "Registro rechazado: se requiere un administrador después del bootstrap "
-                    f"(IP hash={hash_identifier(client_ip)})"
-                )
-                raise HTTPException(status_code=403, detail="Acceso denegado.")
+        if not _smtp_configured():
+            logger.error("Registro habilitado pero SMTP no configurado")
+            raise HTTPException(status_code=500, detail="Error interno.")
 
         role = 'admin' if is_bootstrap else 'user'
         exito = rag_engine.db_messages.register_user(
@@ -695,35 +820,53 @@ async def _register_handler(request: Request, payload: RegisterRequest):
         if not exito:
             raise HTTPException(status_code=400, detail="Acceso denegado.")
         verification_code = f"{secrets.randbelow(1_000_000):06d}"
-        try:
-            rag_engine.db_messages.set_email_verification_code(payload.username, verification_code)
-            _send_verification_email(payload.email, verification_code)
-        except Exception:
+        if not rag_engine.db_messages.set_email_verification_code(payload.username, verification_code):
             rag_engine.db_messages.delete_unverified_user(payload.username)
-            logger.exception("No fue posible enviar la verificación de email")
-            raise HTTPException(status_code=503, detail="No fue posible completar el registro.")
+            raise HTTPException(status_code=500, detail="Error interno.")
+        background_tasks.add_task(
+            _send_verification_email_background,
+            payload.username,
+            payload.email,
+            verification_code,
+        )
         return {
             "status": "pending_verification",
             "message": "Revisa tu correo para verificar la cuenta.",
         }
     except HTTPException:
         raise
-    except Exception as e:
+    except Exception:
         raise HTTPException(status_code=400, detail="Acceso denegado.")
 
 @app.post("/api/auth/register")
+@limiter.limit(REGISTER_ENDPOINT_LIMIT, key_func=_get_client_ip)
+async def auth_register_endpoint(
+    request: Request,
+    payload: RegisterRequest,
+    background_tasks: BackgroundTasks,
+):
+    """Endpoint canónico de registro público (condicional por ALLOW_PUBLIC_REGISTRATION)."""
+    return await _register_handler(request, payload, background_tasks)
+
 @app.post("/api/register")
-@auth_limiter.limit("10/hour")
-async def register_endpoint(request: Request, payload: RegisterRequest):
-    return await _register_handler(request, payload)
+@limiter.limit(REGISTER_ENDPOINT_LIMIT, key_func=_get_client_ip)
+async def register_endpoint_legacy(
+    request: Request,
+    payload: RegisterRequest,
+    background_tasks: BackgroundTasks,
+):
+    """Alias legacy de POST /api/auth/register — misma lógica y límites."""
+    return await _register_handler(request, payload, background_tasks)
 
 @app.post("/api/register/verify")
-@auth_limiter.limit("10/hour")
+@limiter.limit(REGISTER_ENDPOINT_LIMIT, key_func=_get_client_ip)
 async def verify_registration_endpoint(request: Request, payload: VerifyEmailRequest):
+    if not ALLOW_PUBLIC_REGISTRATION and not ALLOW_BOOTSTRAP_REGISTRATION:
+        _raise_registration_disabled()
     client_ip = _get_client_ip(request)
     key = f"{client_ip}:verify:{hash_identifier(payload.email)}"
     if REGISTER_ATTEMPT_TRACKER.is_locked_out(key):
-        _raise_auth_rate_limit(REGISTER_ATTEMPT_TRACKER, key, scope="register_verify")
+        _raise_auth_rate_limit(REGISTER_ATTEMPT_TRACKER, request, key, scope="register_verify")
     verified = rag_engine.db_messages.verify_email_code(payload.email, payload.code)
     REGISTER_ATTEMPT_TRACKER.record(key, verified)
     if not verified:
@@ -750,6 +893,7 @@ async def _login_handler(request: Request, payload: AuthRequest):
         ):
             _raise_auth_rate_limit(
                 LOGIN_ATTEMPT_TRACKER,
+                request,
                 lockout_key,
                 user_lockout_key,
                 scope="login",
@@ -759,6 +903,17 @@ async def _login_handler(request: Request, payload: AuthRequest):
         LOGIN_ATTEMPT_TRACKER.record(lockout_key, valido)
         LOGIN_ATTEMPT_TRACKER.record(user_lockout_key, valido)
         if not valido:
+            if (
+                LOGIN_ATTEMPT_TRACKER.is_locked_out(lockout_key)
+                or LOGIN_ATTEMPT_TRACKER.is_locked_out(user_lockout_key)
+            ):
+                _raise_auth_rate_limit(
+                    LOGIN_ATTEMPT_TRACKER,
+                    request,
+                    lockout_key,
+                    user_lockout_key,
+                    scope="login",
+                )
             raise HTTPException(status_code=401, detail=_LOGIN_FAILURE_DETAIL)
 
         user = rag_engine.db_messages.get_user(payload.username)
@@ -788,7 +943,7 @@ async def _login_handler(request: Request, payload: AuthRequest):
 
 @app.post("/api/auth/login")
 @app.post("/api/login")
-@auth_limiter.limit("60/minute")
+@limiter.limit("5/minute", key_func=_get_client_ip)
 async def login_endpoint(request: Request, payload: AuthRequest):
     return await _login_handler(request, payload)
 
@@ -957,25 +1112,55 @@ async def upload_endpoint(
 
 @app.get("/api/user/list")
 @app.get("/api/users")
-@limiter.limit("30/minute")
+@limiter.limit(ADMIN_RATE_LIMIT, key_func=_admin_rate_limit_key)
 async def list_users(request: Request, admin_user: dict = Depends(require_admin)):
     """Devuelve la lista de usuarios y sus roles para administradores."""
     users = rag_engine.db_messages.list_users()
     return {"users": users}
 
 @app.post("/api/user/role")
-@limiter.limit("30/minute")
+@limiter.limit(ADMIN_RATE_LIMIT, key_func=_admin_rate_limit_key)
 async def change_user_role(
     request: Request,
     target_username: str = Form(...),
     new_role: str = Form(...),
     admin_user: dict = Depends(require_admin),
 ):
-    """Permite al admin actualizar el rol de un usuario."""
+    """Permite al admin actualizar el rol de un usuario (solo degradación o cambios a 'user').
+
+    La elevación a 'admin' está restringida al flujo privilegiado POST /api/admin/roles/promote.
+    """
     target_username = target_username.strip().lower()
     new_role = new_role.strip().lower()
+    client_ip = _get_client_ip(request)
+    user_agent = request.headers.get("User-Agent")
+
     if new_role not in ['admin', 'user']:
         raise HTTPException(status_code=400, detail="El role debe ser 'admin' o 'user'.")
+
+    if new_role == "admin":
+        log_security_event(
+            rag_engine.db_messages,
+            event_type=SECURITY_EVENT_ADMIN_PROMOTION_BLOCKED,
+            actor_user=admin_user,
+            status=STATUS_FAILURE,
+            target_username=target_username,
+            ip_address=client_ip,
+            user_agent=user_agent,
+            details="attempted_via_standard_role_endpoint",
+        )
+        rag_engine.db_messages.log_access_event(
+            username=admin_user["username"],
+            resource=f"user:{target_username}",
+            action="set_role:admin_blocked",
+            allowed=False,
+            client_ip=client_ip,
+        )
+        raise HTTPException(
+            status_code=403,
+            detail="La elevación a administrador requiere el flujo privilegiado "
+                   "(POST /api/admin/roles/promote) con re-autenticación.",
+        )
 
     target_user = rag_engine.db_messages.get_user(target_username)
     if (
@@ -989,7 +1174,7 @@ async def change_user_role(
             resource=f"user:{target_username}",
             action="demote_last_admin",
             allowed=False,
-            client_ip=_get_client_ip(request),
+            client_ip=client_ip,
         )
         raise HTTPException(status_code=400, detail="Acceso denegado.")
 
@@ -999,7 +1184,7 @@ async def change_user_role(
         resource=f"user:{target_username}",
         action=f"set_role:{new_role}",
         allowed=bool(updated),
-        client_ip=_get_client_ip(request),
+        client_ip=client_ip,
     )
     if not updated:
         raise HTTPException(status_code=404, detail="Usuario no encontrado.")
@@ -1009,24 +1194,22 @@ async def change_user_role(
 
 # ---------------------------------------------------------------------------
 # CRUD DE USUARIOS — solo accesible por administradores (require_admin)
+# Creación estándar: rol 'user' únicamente. Admins → flujo privilegiado separado.
 # ---------------------------------------------------------------------------
 
-class AdminUserCreateRequest(BaseModel):
+class StandardUserCreateRequest(BaseModel):
+    """DTO restringido: sin campo 'role' para prevenir mass assignment."""
     username: str = Field(..., min_length=3, max_length=255)
     password: str = Field(..., min_length=8, max_length=255)
-    role: str = Field(default="user")
     email: Optional[str] = Field(default=None, max_length=254)
+
+    class Config:
+        extra = "forbid"
 
     @validator("username")
     def username_valid(cls, v):
         if not v.replace("_", "").replace(".", "").replace("-", "").isalnum():
             raise ValueError("Username inválido")
-        return v.strip().lower()
-
-    @validator("role")
-    def role_valid(cls, v):
-        if v.strip().lower() not in ("user", "admin"):
-            raise ValueError("Rol debe ser 'user' o 'admin'")
         return v.strip().lower()
 
     @validator("email")
@@ -1039,18 +1222,64 @@ class AdminUserCreateRequest(BaseModel):
         return normalized
 
 
+class PrivilegedAdminCreateRequest(BaseModel):
+    """Creación de cuenta administrativa — requiere re-autenticación del actor."""
+    username: str = Field(..., min_length=3, max_length=255)
+    password: str = Field(..., min_length=8, max_length=255)
+    email: Optional[str] = Field(default=None, max_length=254)
+    current_admin_password: str = Field(..., min_length=1, max_length=255)
+
+    class Config:
+        extra = "forbid"
+
+    @validator("username")
+    def username_valid(cls, v):
+        if not v.replace("_", "").replace(".", "").replace("-", "").isalnum():
+            raise ValueError("Username inválido")
+        return v.strip().lower()
+
+    @validator("email")
+    def email_valid(cls, v):
+        if v is None:
+            return v
+        normalized = v.strip().lower()
+        if not re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", normalized):
+            raise ValueError("Email inválido")
+        return normalized
+
+
+class PrivilegedRolePromoteRequest(BaseModel):
+    """Elevación a administrador — requiere re-autenticación del actor."""
+    target_username: str = Field(..., min_length=3, max_length=255)
+    current_admin_password: str = Field(..., min_length=1, max_length=255)
+
+    class Config:
+        extra = "forbid"
+
+    @validator("target_username")
+    def username_valid(cls, v):
+        return v.strip().lower()
+
+
 class AdminPasswordResetRequest(BaseModel):
     password: str = Field(..., min_length=8, max_length=255)
 
 
 @app.post("/api/users")
-@limiter.limit("20/minute")
+@limiter.limit(ADMIN_RATE_LIMIT, key_func=_admin_rate_limit_key)
 async def admin_create_user(
     request: Request,
-    payload: AdminUserCreateRequest,
+    payload: StandardUserCreateRequest,
     admin_user: dict = Depends(require_admin),
 ):
-    """Crea un usuario directamente desde el panel de administración."""
+    """Crea un usuario estándar (rol 'user') desde el panel de administración.
+
+    La creación de cuentas con rol 'admin' está prohibida en este endpoint.
+    Use POST /api/admin/system/users con re-autenticación.
+    """
+    client_ip = _get_client_ip(request)
+    user_agent = request.headers.get("User-Agent")
+
     existing = rag_engine.db_messages.get_user(payload.username)
     if existing:
         raise HTTPException(status_code=409, detail="El usuario ya existe.")
@@ -1058,25 +1287,166 @@ async def admin_create_user(
     ok = rag_engine.db_messages.register_user(
         username=payload.username,
         password=payload.password,
-        role=payload.role,
+        role="user",
         email=payload.email,
         email_verified=True,
     )
     if not ok:
         raise HTTPException(status_code=400, detail="No se pudo crear el usuario.")
 
+    logger.info(
+        "AUDIT admin_create_user | timestamp=%s | admin=%s | created=%s | role=user | ip=%s",
+        datetime.now(timezone.utc).isoformat(),
+        admin_user["username"],
+        payload.username,
+        client_ip,
+    )
     rag_engine.db_messages.log_access_event(
         username=admin_user["username"],
         resource=f"user:{payload.username}",
-        action=f"admin_create:{payload.role}",
+        action="admin_create:user",
         allowed=True,
-        client_ip=_get_client_ip(request),
+        client_ip=client_ip,
     )
-    return {"status": "success", "message": f"Usuario '{payload.username}' creado con rol '{payload.role}'."}
+    return {"status": "success", "message": f"Usuario '{payload.username}' creado con rol 'user'."}
+
+
+@app.post("/api/admin/system/users")
+@limiter.limit("5/minute", key_func=_admin_rate_limit_key)
+async def privileged_create_admin_user(
+    request: Request,
+    payload: PrivilegedAdminCreateRequest,
+    admin_user: dict = Depends(require_admin),
+):
+    """Flujo privilegiado: creación de cuenta administrativa con re-autenticación obligatoria."""
+    client_ip = _get_client_ip(request)
+    user_agent = request.headers.get("User-Agent")
+
+    authorize_privileged_admin_operation(
+        request,
+        admin_user=admin_user,
+        current_admin_password=payload.current_admin_password,
+        db=rag_engine.db_messages,
+        client_ip_getter=_get_client_ip,
+        optional_super_admin_key=SUPER_ADMIN_CREATION_KEY if not ALLOW_ADMIN_CREATION else "",
+        provided_super_admin_key=request.headers.get("X-Super-Admin-Key", ""),
+    )
+
+    existing = rag_engine.db_messages.get_user(payload.username)
+    if existing:
+        raise HTTPException(status_code=409, detail="El usuario ya existe.")
+
+    ok = rag_engine.db_messages.register_user(
+        username=payload.username,
+        password=payload.password,
+        role="admin",
+        email=payload.email,
+        email_verified=True,
+    )
+    if not ok:
+        log_security_event(
+            rag_engine.db_messages,
+            event_type=SECURITY_EVENT_ADMIN_CREATED,
+            actor_user=admin_user,
+            status=STATUS_FAILURE,
+            target_username=payload.username,
+            ip_address=client_ip,
+            user_agent=user_agent,
+            details="register_failed",
+        )
+        raise HTTPException(status_code=400, detail="No se pudo crear el administrador.")
+
+    created_user = rag_engine.db_messages.get_user(payload.username)
+    log_security_event(
+        rag_engine.db_messages,
+        event_type=SECURITY_EVENT_ADMIN_CREATED,
+        actor_user=admin_user,
+        status=STATUS_SUCCESS,
+        target_user=created_user,
+        ip_address=client_ip,
+        user_agent=user_agent,
+    )
+    rag_engine.db_messages.log_access_event(
+        username=admin_user["username"],
+        resource=f"user:{payload.username}",
+        action="privileged_admin_create:admin",
+        allowed=True,
+        client_ip=client_ip,
+    )
+    return {
+        "status": "success",
+        "message": f"Administrador '{payload.username}' creado correctamente.",
+    }
+
+
+@app.post("/api/admin/roles/promote")
+@limiter.limit("5/minute", key_func=_admin_rate_limit_key)
+async def privileged_promote_to_admin(
+    request: Request,
+    payload: PrivilegedRolePromoteRequest,
+    admin_user: dict = Depends(require_admin),
+):
+    """Flujo privilegiado: eleva un usuario existente a rol 'admin' con re-autenticación."""
+    client_ip = _get_client_ip(request)
+    user_agent = request.headers.get("User-Agent")
+    target_username = payload.target_username.strip().lower()
+
+    authorize_privileged_admin_operation(
+        request,
+        admin_user=admin_user,
+        current_admin_password=payload.current_admin_password,
+        db=rag_engine.db_messages,
+        client_ip_getter=_get_client_ip,
+        optional_super_admin_key=SUPER_ADMIN_CREATION_KEY if not ALLOW_ADMIN_CREATION else "",
+        provided_super_admin_key=request.headers.get("X-Super-Admin-Key", ""),
+    )
+
+    target_user = rag_engine.db_messages.get_user(target_username)
+    if not target_user:
+        raise HTTPException(status_code=404, detail="Usuario no encontrado.")
+
+    if target_user["role"] == "admin":
+        raise HTTPException(status_code=400, detail="El usuario ya es administrador.")
+
+    updated = rag_engine.db_messages.update_user_role(target_username, "admin")
+    if not updated:
+        log_security_event(
+            rag_engine.db_messages,
+            event_type=SECURITY_EVENT_ADMIN_ROLE_PROMOTED,
+            actor_user=admin_user,
+            status=STATUS_FAILURE,
+            target_user=target_user,
+            ip_address=client_ip,
+            user_agent=user_agent,
+            details="update_failed",
+        )
+        raise HTTPException(status_code=400, detail="No se pudo promover al usuario.")
+
+    promoted_user = rag_engine.db_messages.get_user(target_username)
+    log_security_event(
+        rag_engine.db_messages,
+        event_type=SECURITY_EVENT_ADMIN_ROLE_PROMOTED,
+        actor_user=admin_user,
+        status=STATUS_SUCCESS,
+        target_user=promoted_user,
+        ip_address=client_ip,
+        user_agent=user_agent,
+    )
+    rag_engine.db_messages.log_access_event(
+        username=admin_user["username"],
+        resource=f"user:{target_username}",
+        action="privileged_promote:admin",
+        allowed=True,
+        client_ip=client_ip,
+    )
+    return {
+        "status": "success",
+        "message": f"Usuario '{target_username}' promovido a administrador.",
+    }
 
 
 @app.put("/api/users/{target_username}/password")
-@limiter.limit("20/minute")
+@limiter.limit(ADMIN_RATE_LIMIT, key_func=_admin_rate_limit_key)
 async def admin_reset_password(
     request: Request,
     target_username: str,
@@ -1085,7 +1455,10 @@ async def admin_reset_password(
 ):
     """Permite al admin resetear la contraseña de cualquier usuario."""
     target_username = target_username.strip().lower()
-    if not rag_engine.db_messages.get_user(target_username):
+    client_ip = _get_client_ip(request)
+    user_agent = request.headers.get("User-Agent")
+    target_user = rag_engine.db_messages.get_user(target_username)
+    if not target_user:
         raise HTTPException(status_code=404, detail="Usuario no encontrado.")
 
     ok = rag_engine.db_messages.update_user_password(target_username, payload.password)
@@ -1094,15 +1467,25 @@ async def admin_reset_password(
         resource=f"user:{target_username}",
         action="password_reset",
         allowed=ok,
-        client_ip=_get_client_ip(request),
+        client_ip=client_ip,
     )
+    if target_user["role"] == "admin":
+        log_security_event(
+            rag_engine.db_messages,
+            event_type=SECURITY_EVENT_ADMIN_PASSWORD_RESET,
+            actor_user=admin_user,
+            status=STATUS_SUCCESS if ok else STATUS_FAILURE,
+            target_user=target_user,
+            ip_address=client_ip,
+            user_agent=user_agent,
+        )
     if not ok:
         raise HTTPException(status_code=400, detail="No se pudo actualizar la contraseña.")
     return {"status": "success", "message": f"Contraseña de '{target_username}' actualizada."}
 
 
 @app.delete("/api/users/{target_username}")
-@limiter.limit("20/minute")
+@limiter.limit(ADMIN_RATE_LIMIT, key_func=_admin_rate_limit_key)
 async def admin_delete_user(
     request: Request,
     target_username: str,
@@ -1110,6 +1493,8 @@ async def admin_delete_user(
 ):
     """Elimina un usuario. Protecciones: no puede eliminarse a sí mismo ni al último admin."""
     target_username = target_username.strip().lower()
+    client_ip = _get_client_ip(request)
+    user_agent = request.headers.get("User-Agent")
 
     if target_username == admin_user["username"]:
         raise HTTPException(status_code=400, detail="No puedes eliminar tu propia cuenta.")
@@ -1119,23 +1504,44 @@ async def admin_delete_user(
         raise HTTPException(status_code=404, detail="Usuario no encontrado.")
 
     if target_user["role"] == "admin" and rag_engine.db_messages.count_admins() <= 1:
+        log_security_event(
+            rag_engine.db_messages,
+            event_type=SECURITY_EVENT_ADMIN_DELETED,
+            actor_user=admin_user,
+            status=STATUS_FAILURE,
+            target_user=target_user,
+            ip_address=client_ip,
+            user_agent=user_agent,
+            details="last_admin_protected",
+        )
         rag_engine.db_messages.log_access_event(
             username=admin_user["username"],
             resource=f"user:{target_username}",
             action="delete_last_admin",
             allowed=False,
-            client_ip=_get_client_ip(request),
+            client_ip=client_ip,
         )
         raise HTTPException(status_code=400, detail="No puedes eliminar al único administrador.")
 
+    is_admin_target = target_user["role"] == "admin"
     ok = rag_engine.db_messages.delete_user(target_username)
     rag_engine.db_messages.log_access_event(
         username=admin_user["username"],
         resource=f"user:{target_username}",
         action="delete_user",
         allowed=ok,
-        client_ip=_get_client_ip(request),
+        client_ip=client_ip,
     )
+    if is_admin_target:
+        log_security_event(
+            rag_engine.db_messages,
+            event_type=SECURITY_EVENT_ADMIN_DELETED,
+            actor_user=admin_user,
+            status=STATUS_SUCCESS if ok else STATUS_FAILURE,
+            target_user=target_user,
+            ip_address=client_ip,
+            user_agent=user_agent,
+        )
     if not ok:
         raise HTTPException(status_code=400, detail="No se pudo eliminar el usuario.")
     return {"status": "success", "message": f"Usuario '{target_username}' eliminado."}
@@ -1181,36 +1587,220 @@ def _sync_inventory_chroma(sku: str, *, delete: bool = False) -> None:
     except Exception as e:
         logger.warning("Sincronización ChromaDB omitida para SKU %s: %s", sku, e)
 
-def _resolve_conversation_id(requested_id: Optional[str], user: dict, client_ip: str) -> str:
-    """Acepta únicamente UUIDv4 y comprueba propiedad antes de reutilizar un recurso."""
-    if not requested_id:
-        return str(uuid.uuid4())
+def _parse_conversation_uuid(conversation_id: str) -> Optional[str]:
+    """Normaliza y valida UUID v4; retorna None si el formato es inválido."""
+    conversation_id_safe = str(conversation_id or "").strip()[:255]
+    if not conversation_id_safe:
+        return None
     try:
-        parsed = uuid.UUID(str(requested_id))
-        if parsed.version != 4 or str(parsed) != str(requested_id).lower():
-            raise ValueError
+        parsed = uuid.UUID(conversation_id_safe)
+        if parsed.version != 4 or str(parsed) != conversation_id_safe.lower():
+            return None
     except (ValueError, TypeError, AttributeError):
-        raise HTTPException(status_code=400, detail="Identificador de conversación inválido.")
-    owner_id = rag_engine.db_messages.get_conversation_owner_id(str(parsed))
-    allowed = owner_id is None or hmac.compare_digest(str(owner_id), str(user["id"]))
-    if owner_id is not None:
-        rag_engine.db_messages.log_access_event(
-            username=user["username"],
-            resource=f"conversation:{parsed}",
-            action="write",
-            allowed=allowed,
-            client_ip=client_ip,
-        )
-    if not allowed:
-        raise HTTPException(status_code=404, detail="Conversación no encontrada.")
+        return None
     return str(parsed)
+
+
+@dataclass(frozen=True)
+class ConversationResolution:
+    conversation_id: str
+    created_new: bool = False
+    fallback_reason: Optional[str] = None
+
+
+def _resolve_conversation_for_chat(
+    requested_id: Optional[str],
+    user: dict,
+    client_ip: str,
+) -> ConversationResolution:
+    """
+    Resuelve conversation_id para chat/stream:
+    - Sin ID → nueva conversación.
+    - UUID inválido → HTTP 400 estructurado.
+    - UUID válido inexistente → se conserva (creación diferida en backend).
+    - UUID de otro usuario → fallback transparente con nueva sesión.
+    """
+    normalized = (requested_id or "").strip()
+    if not normalized:
+        return ConversationResolution(
+            conversation_id=str(uuid.uuid4()),
+            created_new=True,
+            fallback_reason="missing",
+        )
+
+    parsed_id = _parse_conversation_uuid(normalized)
+    if parsed_id is None:
+        raise HTTPException(
+            status_code=400,
+            detail={
+                "error": "invalid_conversation_id_format",
+                "message": "El identificador de conversación no tiene un formato UUID v4 válido.",
+            },
+        )
+
+    owner_id = rag_engine.db_messages.get_conversation_owner_id(parsed_id)
+    if owner_id is None:
+        return ConversationResolution(conversation_id=parsed_id, created_new=True)
+
+    allowed = hmac.compare_digest(str(owner_id), str(user["id"]))
+    rag_engine.db_messages.log_access_event(
+        username=user["username"],
+        resource=f"conversation:{parsed_id}",
+        action="write",
+        allowed=allowed,
+        client_ip=client_ip,
+    )
+    if not allowed:
+        fallback_id = str(uuid.uuid4())
+        logger.warning(
+            "Invalid conversation_id provided, created new fallback session "
+            "(user='%s', requested='%s', fallback='%s')",
+            user["username"],
+            parsed_id,
+            fallback_id,
+        )
+        return ConversationResolution(
+            conversation_id=fallback_id,
+            created_new=True,
+            fallback_reason="not_owned",
+        )
+
+    return ConversationResolution(conversation_id=parsed_id, created_new=False)
+
+
+def _ensure_conversation_record(conversation_id: str, username: str) -> None:
+    """Crea la conversación si no existe; no interrumpe el flujo de inferencia."""
+    try:
+        rag_engine.db_messages.create_conversation(conversation_id, username)
+    except Exception:
+        logger.warning(
+            "No se pudo crear o confirmar la conversación '%s' para '%s'",
+            conversation_id,
+            username,
+            exc_info=True,
+        )
+
+
+def _touch_conversation_timestamp(conversation_id: str, username: str) -> None:
+    try:
+        rag_engine.db_messages.update_conversation_timestamp(conversation_id, username)
+    except Exception:
+        logger.warning(
+            "No se pudo actualizar timestamp de conversación '%s'",
+            conversation_id,
+            exc_info=True,
+        )
+
+
+_SSE_STREAM_ERROR_MESSAGE = (
+    "Ocurrió un inconveniente al procesar tu solicitud, pero tu sesión sigue activa. "
+    "Por favor, reintenta tu consulta."
+)
+
+
+def _sse_meta_event(resolution: ConversationResolution) -> str:
+    payload = {
+        "type": "meta",
+        "content": {
+            "conversation_id": resolution.conversation_id,
+            "created_new": resolution.created_new,
+        },
+    }
+    if resolution.fallback_reason:
+        payload["content"]["fallback_reason"] = resolution.fallback_reason
+    return f"data: {json.dumps(payload, ensure_ascii=False)}\n\n"
+
+
+def _sse_done_event(conversation_id: str) -> str:
+    return f"data: {json.dumps({'type': 'done', 'content': conversation_id}, ensure_ascii=False)}\n\n"
+
+
+def _sse_error_event(message: str = _SSE_STREAM_ERROR_MESSAGE) -> str:
+    return f"data: {json.dumps({'type': 'error', 'content': {'message': message}}, ensure_ascii=False)}\n\n"
+
+# ---------------------------------------------------------------------------
+# SSE / Source payload sanitisers — prevent internal metadata leakage
+# ---------------------------------------------------------------------------
+
+# Patterns that reveal backend internals and must never reach the client.
+_INTERNAL_SOURCE_RE = re.compile(
+    r'inventario[_\s]+sqlite|inventario\s+v\d|chroma(?:db)?|_db\b|\.xlsx?$|\.xls$|\.csv$|\.pdf$|\.txt$',
+    re.IGNORECASE,
+)
+
+# Phase messages emitted by the RAG engine that may still carry internal names.
+_INTERNAL_PHASE_RE = re.compile(
+    r'ChromaDB|inventario_sqlite|inventario\s+v\d+|\.xlsx?|\.xls|Excel importad'
+    r'|\bLLM\b|Ollama|Chroma|SQLite|inventario estructurado|bind_tools|vector',
+    re.IGNORECASE,
+)
+
+_PHASE_REPLACEMENTS: list[tuple[re.Pattern, str]] = [
+    # Technology / component names
+    (re.compile(r'ChromaDB', re.IGNORECASE), 'base de conocimiento'),
+    (re.compile(r'\bOllama\b', re.IGNORECASE), 'motor de análisis'),
+    (re.compile(r'\bSQLite\b', re.IGNORECASE), 'almacenamiento'),
+    (re.compile(r'\bLLM\b', re.IGNORECASE), 'modelo'),
+    (re.compile(r'\bvector(?:ial|es)?\b', re.IGNORECASE), 'semántico'),
+    # Internal source / collection identifiers
+    (re.compile(r'inventario_sqlite', re.IGNORECASE), 'catálogo'),
+    (re.compile(r'inventario\s+v\d+\s*\.?\w*', re.IGNORECASE), 'catálogo'),
+    (re.compile(r'inventario estructurado', re.IGNORECASE), 'base de conocimientos'),
+    # File references
+    (re.compile(r'tablas de Excel importadas?', re.IGNORECASE), 'fuentes de datos'),
+    (re.compile(r'\b\.xlsx?\b|\b\.xls\b|\b\.csv\b', re.IGNORECASE), ''),
+    # Internal pipeline step descriptions that may leak reasoning traces
+    (re.compile(r'ejecuciones lógicas en el (?:LLM|modelo)', re.IGNORECASE), 'procesamiento'),
+    (re.compile(r'bind_tools', re.IGNORECASE), 'análisis'),
+]
+
+# Rutas de filesystem que no deben aparecer en eventos SSE de fase.
+_INTERNAL_PATH_RE = re.compile(
+    r'(?:[A-Za-z]:\\|/|\\)[\w./\\-]+|'
+    r'\([\s]*[/\\][\w./\\-]*[\s]*\)|'
+    r'\binventario\s*v\d+\b',
+    re.IGNORECASE,
+)
+
+
+def _sanitize_source_label(raw: str) -> str:
+    """Map raw backend source identifiers to safe, user-facing labels."""
+    if not raw or raw.lower() in ("unknown", "desconocido", "?"):
+        return "Base de conocimiento"
+    if _INTERNAL_SOURCE_RE.search(raw):
+        return "Catálogo de productos"
+    # Strip file extension and path components; truncate to 60 chars.
+    label = os.path.splitext(os.path.basename(raw))[0][:60].strip()
+    return label or "Base de conocimiento"
+
+
+def _sanitize_sse_phase(content: str) -> str:
+    """Remove any residual internal system names from phase event content."""
+    if not content:
+        return content
+    for pattern, replacement in _PHASE_REPLACEMENTS:
+        content = pattern.sub(replacement, content)
+    content = _INTERNAL_PATH_RE.sub("", content)
+    content = re.sub(r"\s{2,}", " ", content).strip()
+    content = re.sub(r"\(\s*\)", "", content).strip()
+    return content
+
+
+def _sanitize_source_snippet(raw: str, *, max_length: int = 240) -> str:
+    """Trunca y enmascara PII/rutas en fragmentos expuestos al cliente."""
+    if not raw:
+        return ""
+    snippet = mask_pii_in_text(str(raw))
+    snippet = _INTERNAL_PATH_RE.sub("", snippet)
+    snippet = _INTERNAL_SOURCE_RE.sub("[fuente interna]", snippet)
+    return snippet[:max_length].strip()
+
 
 def _format_chat_sources(docs) -> list:
     return [
         {
-            "source": doc.metadata.get("source", "unknown")[:255],
-            "chunk_id": str(doc.metadata.get("chunk_id", "?"))[:255],
-            "snippet": doc.page_content[:240],
+            "source": _sanitize_source_label(doc.metadata.get("source", "")),
+            "snippet": _sanitize_source_snippet(doc.page_content),
         }
         for doc in docs
     ]
@@ -1218,10 +1808,12 @@ def _format_chat_sources(docs) -> list:
 
 def _chat_stream_events(
     safe_question: str,
-    conversation_id: str,
+    resolution: ConversationResolution,
     authenticated_username: str,
 ):
     """Generador SSE: reenvía fases, tokens y resultado final del RAG."""
+    conversation_id = resolution.conversation_id
+    yield _sse_meta_event(resolution)
     try:
         for chunk in rag_engine.query_stream(
             safe_question, conversation_id, username=authenticated_username
@@ -1232,29 +1824,41 @@ def _chat_stream_events(
                     "type": "sources",
                     "content": _format_chat_sources(chunk.get("content") or []),
                 }
-            elif chunk_type in ("phase", "token", "final", "ttft", "latency"):
+            elif chunk_type == "phase":
+                # Defence-in-depth: sanitise any residual internal names even if
+                # rag_engine already uses generic messages.
+                payload = {
+                    "type": "phase",
+                    "content": _sanitize_sse_phase(str(chunk.get("content", ""))),
+                }
+            elif chunk_type in ("ttft", "latency"):
+                # Internal telemetry — log server-side only, never forward to client.
+                logger.debug("SSE telemetry [%s]: %.1f ms", chunk_type, chunk.get("content", 0))
+                continue
+            elif chunk_type in ("token", "final"):
                 payload = chunk
             else:
                 continue
             yield f"data: {json.dumps(payload, ensure_ascii=False)}\n\n"
 
-        rag_engine.db_messages.update_conversation_timestamp(conversation_id, authenticated_username)
-        yield f"data: {json.dumps({'type': 'done', 'content': conversation_id}, ensure_ascii=False)}\n\n"
+        _touch_conversation_timestamp(conversation_id, authenticated_username)
+        yield _sse_done_event(conversation_id)
     except (TimeoutError, httpx.HTTPError, requests.exceptions.RequestException):
         msg = (
             "No pude contactar con Ollama en este momento. El servicio puede estar ocupado "
             "o no disponible. Intenta de nuevo en unos segundos."
         )
         yield f"data: {json.dumps({'type': 'final', 'content': msg}, ensure_ascii=False)}\n\n"
-        yield f"data: {json.dumps({'type': 'done', 'content': conversation_id}, ensure_ascii=False)}\n\n"
+        yield _sse_done_event(conversation_id)
     except Exception as exc:
-        logger.error("Chat stream error: %s", exc)
-        yield f"data: {json.dumps({'type': 'error', 'content': 'No se pudo procesar la consulta.'}, ensure_ascii=False)}\n\n"
+        logger.exception("Chat stream error: %s", exc)
+        yield _sse_error_event()
+        yield _sse_done_event(conversation_id)
 
 # --- ENDPOINT DEL CHAT CON INFERENCIA DE OLLAMA (CON SEGURIDAD LLM) ---
 @app.post("/api/chat")
 @limiter.limit("60/hour", key_func=_get_client_ip)
-@limiter.limit("20/hour", key_func=_user_rate_limit_key)
+@limiter.limit(CHAT_RATE_LIMIT, key_func=_user_rate_limit_key)
 async def chat_endpoint(
     request: Request,
     chat_request: ChatRequest,
@@ -1271,12 +1875,13 @@ async def chat_endpoint(
     """
     try:
         authenticated_username = authenticated_user["username"]
-
-        conversation_id = _resolve_conversation_id(
+        client_ip = _get_client_ip(request)
+        resolution = _resolve_conversation_for_chat(
             chat_request.conversation_id,
             authenticated_user,
-            _get_client_ip(request),
+            client_ip,
         )
+        conversation_id = resolution.conversation_id
 
         # Sanitizar input de usuario (LLM01:2023 - Prompt Injection Protection)
         safe_question = _sanitize_prompt(chat_request.question)
@@ -1301,10 +1906,11 @@ async def chat_endpoint(
                 "content": SAFE_REFUSAL_MESSAGE,
                 "sources": [],
                 "conversation_id": conversation_id,
+                "conversation_created_new": resolution.created_new,
             }
 
         # Crear conversación si no existe (aislada por usuario autenticado, fix IDOR)
-        rag_engine.db_messages.create_conversation(conversation_id, authenticated_username)
+        _ensure_conversation_record(conversation_id, authenticated_username)
 
         # Siempre usar query_stream: consulta SQLite inventario, Excel, ChromaDB y atributos.
         try:
@@ -1316,14 +1922,8 @@ async def chat_endpoint(
                 if chunk["type"] == "final":
                     full_response = chunk["content"]
                 elif chunk["type"] == "sources":
-                    sources = [
-                        {
-                            "source": doc.metadata.get("source", "unknown")[:255],
-                            "chunk_id": str(doc.metadata.get("chunk_id", "?"))[:255],
-                            "snippet": doc.page_content[:240]
-                        }
-                        for doc in chunk["content"]
-                    ]
+                    # Use the same sanitization layer applied in the streaming path.
+                    sources = _format_chat_sources(chunk.get("content") or [])
             
             # Limitar tamaño de respuesta y aplicar filtro de salida como segunda capa
             # de defensa (además del filtrado ya aplicado dentro de rag_engine).
@@ -1331,13 +1931,14 @@ async def chat_endpoint(
             full_response, _leaked = sanitize_llm_output(full_response)
 
             # Actualizar timestamp de conversación
-            rag_engine.db_messages.update_conversation_timestamp(conversation_id, authenticated_username)
+            _touch_conversation_timestamp(conversation_id, authenticated_username)
 
             return {
                 "role": "assistant",
                 "content": full_response,
                 "sources": sources,
                 "conversation_id": conversation_id,
+                "conversation_created_new": resolution.created_new,
             }
         except (TimeoutError, httpx.HTTPError, requests.exceptions.RequestException):
             return {
@@ -1345,6 +1946,16 @@ async def chat_endpoint(
                 "content": "No pude contactar con Ollama en este momento. El servicio puede estar ocupado o no disponible. Intenta de nuevo en unos segundos.",
                 "sources": [],
                 "conversation_id": conversation_id,
+                "conversation_created_new": resolution.created_new,
+            }
+        except Exception as infer_err:
+            logger.warning("Chat inferencia degradada: %s", infer_err)
+            return {
+                "role": "assistant",
+                "content": _SSE_STREAM_ERROR_MESSAGE,
+                "sources": [],
+                "conversation_id": conversation_id,
+                "conversation_created_new": resolution.created_new,
             }
     except HTTPException:
         raise
@@ -1354,8 +1965,8 @@ async def chat_endpoint(
 
 
 @app.post("/api/chat/stream")
-@limiter.limit("60/hour", key_func=_get_client_ip)
-@limiter.limit("20/hour", key_func=_user_rate_limit_key)
+@limiter.limit("30/minute", key_func=_get_client_ip)
+@limiter.limit(CHAT_STREAM_RATE_LIMIT, key_func=_user_rate_limit_key)
 async def chat_stream_endpoint(
     request: Request,
     chat_request: ChatRequest,
@@ -1363,12 +1974,13 @@ async def chat_stream_endpoint(
 ):
     """Chat con streaming SSE — evita timeout 524 en túneles Cloudflare."""
     authenticated_username = authenticated_user["username"]
-
-    conversation_id = _resolve_conversation_id(
+    client_ip = _get_client_ip(request)
+    resolution = _resolve_conversation_for_chat(
         chat_request.conversation_id,
         authenticated_user,
-        _get_client_ip(request),
+        client_ip,
     )
+    conversation_id = resolution.conversation_id
     safe_question = _sanitize_prompt(chat_request.question)
 
     injection_detected, pattern = detect_prompt_injection(safe_question)
@@ -1378,30 +1990,48 @@ async def chat_stream_endpoint(
             authenticated_username,
             pattern,
         )
-        rag_engine.db_messages.create_conversation(conversation_id, authenticated_username)
-        rag_engine.db_messages.save_message(conversation_id, "user", safe_question, username=authenticated_username)
-        rag_engine.db_messages.save_message(conversation_id, "assistant", SAFE_REFUSAL_MESSAGE, username=authenticated_username)
-        rag_engine.db_messages.registrar_metricas_auditoria(
-            conversation_id, safe_question, SAFE_REFUSAL_MESSAGE, 0.0, 0.0, 0, True,
-            [{"status": "BLOCKED_BY_GUARDRAIL", "pattern": pattern}], username=authenticated_username
-        )
+        _ensure_conversation_record(conversation_id, authenticated_username)
+        try:
+            rag_engine.db_messages.save_message(conversation_id, "user", safe_question, username=authenticated_username)
+            rag_engine.db_messages.save_message(conversation_id, "assistant", SAFE_REFUSAL_MESSAGE, username=authenticated_username)
+            rag_engine.db_messages.registrar_metricas_auditoria(
+                conversation_id, safe_question, SAFE_REFUSAL_MESSAGE, 0.0, 0.0, 0, True,
+                [{"status": "BLOCKED_BY_GUARDRAIL", "pattern": pattern}], username=authenticated_username
+            )
+        except Exception:
+            logger.warning(
+                "Persistencia omitida tras bloqueo de guardrail (conv=%s)",
+                conversation_id,
+                exc_info=True,
+            )
 
         def blocked_stream():
+            yield _sse_meta_event(resolution)
             yield f"data: {json.dumps({'type': 'final', 'content': SAFE_REFUSAL_MESSAGE}, ensure_ascii=False)}\n\n"
             yield f"data: {json.dumps({'type': 'sources', 'content': []}, ensure_ascii=False)}\n\n"
-            yield f"data: {json.dumps({'type': 'done', 'content': conversation_id}, ensure_ascii=False)}\n\n"
+            yield _sse_done_event(conversation_id)
 
         return StreamingResponse(
             blocked_stream(),
             media_type="text/event-stream",
-            headers={"Cache-Control": "no-cache", "Connection": "keep-alive", "X-Accel-Buffering": "no"},
+            headers={
+                "Cache-Control": "no-cache",
+                "Connection": "keep-alive",
+                "X-Accel-Buffering": "no",
+                "X-Conversation-Id": conversation_id,
+            },
         )
 
-    rag_engine.db_messages.create_conversation(conversation_id, authenticated_username)
+    _ensure_conversation_record(conversation_id, authenticated_username)
     return StreamingResponse(
-        _chat_stream_events(safe_question, conversation_id, authenticated_username),
+        _chat_stream_events(safe_question, resolution, authenticated_username),
         media_type="text/event-stream",
-        headers={"Cache-Control": "no-cache", "Connection": "keep-alive", "X-Accel-Buffering": "no"},
+        headers={
+            "Cache-Control": "no-cache",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",
+            "X-Conversation-Id": conversation_id,
+        },
     )
 
 # --- ENDPOINTS DE MONITOREO Y DEPURACIÓN ---
@@ -1687,18 +2317,97 @@ async def clear_endpoint(request: Request, admin_user: dict = Depends(require_ad
         logger.error(f"Clear error: {e}")
         raise HTTPException(status_code=403, detail="Acceso denegado.")
 
-# --- ENDPOINTS DE GESTIÓN DE CONVERSACIONES ---
+# ---------------------------------------------------------------------------
+# CONVERSATION ENDPOINTS — OWNERSHIP, PAGINATION AND AUDIT HARDENING
+# ---------------------------------------------------------------------------
+
+_CONVERSATIONS_MAX_LIMIT = 50  # Hard ceiling on page size
+
+
+def _validate_conversation_uuid(conversation_id: str) -> str:
+    """Rechaza IDs malformados para impedir enumeración por patrones inválidos."""
+    parsed = _parse_conversation_uuid(conversation_id)
+    if parsed is None:
+        raise HTTPException(
+            status_code=400,
+            detail={
+                "error": "invalid_conversation_id_format",
+                "message": "El identificador de conversación no tiene un formato UUID v4 válido.",
+            },
+        )
+    return parsed
+
+
+def _assert_conversation_ownership(
+    conversation_id: str,
+    user: dict,
+    client_ip: str,
+    action: str = "read",
+) -> None:
+    """
+    Verifica que la conversación pertenezca al user_id del JWT.
+    Responde 404 uniforme si no hay propiedad (anti-enumeración BOLA/IDOR).
+    Los administradores NO reciben bypass en endpoints estándar.
+    """
+    owner_id = rag_engine.db_messages.get_conversation_owner_id(conversation_id)
+    owns_conversation = bool(
+        owner_id and hmac.compare_digest(str(owner_id), str(user["id"]))
+    )
+    rag_engine.db_messages.log_access_event(
+        username=user["username"],
+        resource=f"conversation:{conversation_id}",
+        action=action,
+        allowed=owns_conversation,
+        client_ip=client_ip,
+    )
+    if not owns_conversation:
+        logger.warning(
+            "Acceso no autorizado a conversación '%s' por user_id='%s' (posible IDOR/BOLA)",
+            conversation_id,
+            user.get("id"),
+        )
+        raise HTTPException(status_code=404, detail="Conversación no encontrada.")
+
+
+class AdminConversationAuditRequest(BaseModel):
+    """Justificación obligatoria para lectura administrativa de conversaciones ajenas."""
+    reason: str = Field(..., min_length=10, max_length=500)
+    ticket_id: Optional[str] = Field(None, min_length=3, max_length=100)
+
+
 @app.get("/api/chats")
 @app.get("/api/conversations")
 @limiter.limit("30/minute")
-async def get_conversations(request: Request, user: dict = Depends(require_auth)):
-    """Historial de chats del usuario autenticado (filtrado por user_id en BD)."""
+async def get_conversations(
+    request: Request,
+    user: dict = Depends(require_auth),
+    page: int = Query(default=1, ge=1, le=10_000),
+    limit: int = Query(default=20, ge=1, le=_CONVERSATIONS_MAX_LIMIT),
+):
+    """Historial de chats del usuario autenticado (filtrado estricto por user_id del JWT).
+
+    Incluso usuarios con rol admin solo ven sus propias conversaciones en este endpoint.
+    Pagination: ?page=N&limit=M (max limit = 50).
+    """
     try:
-        conversations = rag_engine.db_messages.get_user_conversations(user["username"])
-        return {"status": "ok", "conversations": conversations}
+        all_convs = rag_engine.db_messages.get_user_conversations_by_user_id(user["id"])
+        total = len(all_convs)
+        offset = (page - 1) * limit
+        page_convs = all_convs[offset: offset + limit]
+        return {
+            "status": "ok",
+            "conversations": page_convs,
+            "pagination": {
+                "page": page,
+                "limit": limit,
+                "total": total,
+                "pages": max(1, (total + limit - 1) // limit),
+            },
+        }
     except Exception as e:
         logger.error(f"Get conversations error: {e}")
         raise HTTPException(status_code=500, detail="Acceso denegado.")
+
 
 @app.get("/api/conversations/{conversation_id}")
 @limiter.limit("30/minute")
@@ -1708,49 +2417,108 @@ async def get_conversation(
     user: dict = Depends(require_auth),
 ):
     """
-    Obtiene todos los mensajes de una conversación.
+    Obtiene los mensajes de una conversación propia.
 
-    CRÍTICA 2 (IDOR, CWE-639): además de que la propiedad ahora se aplica a nivel de
-    esquema (get_conversation_messages solo puede devolver filas de 'username'), se
-    verifica explícitamente la propiedad aquí y se registra en el log de auditoría de
-    accesos tanto los intentos permitidos como los denegados, para poder detectar
-    enumeración de IDs ajenos.
+    CWE-639/BOLA: verificación explícita user_id == owner antes de devolver datos.
+    Intentos sobre conversaciones ajenas → 404 uniforme + audit log.
     """
     client_ip = _get_client_ip(request)
     try:
-        username = user["username"]
-        
-        # Sanitizar conversation_id
-        conversation_id_safe = str(conversation_id).strip()[:255]
+        conversation_id_safe = _validate_conversation_uuid(conversation_id)
+        _assert_conversation_ownership(conversation_id_safe, user, client_ip, action="read")
 
-        owner_id = rag_engine.db_messages.get_conversation_owner_id(conversation_id_safe)
-        owns_conversation = bool(
-            owner_id and hmac.compare_digest(str(owner_id), str(user["id"]))
+        messages = rag_engine.db_messages.get_conversation_messages_for_user_id(
+            conversation_id_safe, user["id"]
         )
-        rag_engine.db_messages.log_access_event(
-            username=username, resource=f"conversation:{conversation_id_safe}",
-            action="read", allowed=owns_conversation, client_ip=client_ip
-        )
-        if not owns_conversation:
-            logger.warning(
-                f"Intento de acceso no autorizado a conversación '{conversation_id_safe}' "
-                f"por usuario '{username}' (posible IDOR)"
-            )
-            # 404 en vez de 403: no confirmamos ni negamos la existencia de una
-            # conversación ajena, para no facilitar la enumeración de IDs.
-            raise HTTPException(status_code=404, detail="Conversación no encontrada.")
-
-        try:
-            messages = rag_engine.db_messages.get_conversation_messages(conversation_id_safe, username)
-            return {"status": "ok", "messages": messages}
-        except Exception as e:
-            logger.error(f"Get conversation messages error: {e}")
-            raise HTTPException(status_code=500, detail="Acceso denegado.")
+        return {"status": "ok", "messages": messages}
     except HTTPException:
         raise
     except Exception as e:
         logger.error(f"Get conversation error: {e}")
-        raise HTTPException(status_code=401, detail="Acceso denegado.")
+        raise HTTPException(status_code=500, detail="Acceso denegado.")
+
+
+@app.post("/api/admin/conversations/{conversation_id}/audit")
+@limiter.limit("10/minute")
+async def admin_audit_conversation(
+    request: Request,
+    conversation_id: str,
+    payload: AdminConversationAuditRequest,
+    admin_user: dict = Depends(require_admin),
+):
+    """
+    Lectura administrativa de una conversación de terceros con justificación obligatoria.
+
+    Requiere rol admin, ALLOW_ADMIN_CONVERSATION_AUDIT=true y campo reason (≥10 chars).
+    Registra trazabilidad inmutable: admin_id, target_user_id, justification, IP, User-Agent.
+    PII en mensajes se enmascara salvo ALLOW_PII_UNMASKED_AUDIT=true.
+    """
+    if not ALLOW_ADMIN_CONVERSATION_AUDIT:
+        raise HTTPException(status_code=404, detail="Not found")
+
+    client_ip = _get_client_ip(request)
+    user_agent = request.headers.get("User-Agent", "")
+    conversation_id_safe = _validate_conversation_uuid(conversation_id)
+
+    record = rag_engine.db_messages.get_conversation_record(conversation_id_safe)
+    if not record:
+        raise HTTPException(status_code=404, detail="Conversación no encontrada.")
+
+    justification = payload.reason.strip()
+    ticket_id = payload.ticket_id.strip() if payload.ticket_id else None
+    if ticket_id:
+        justification = f"[ticket:{ticket_id}] {justification}"
+
+    target_user_id = str(record.get("user_id") or "")
+
+    rag_engine.db_messages.log_conversation_audit_access(
+        admin_id=str(admin_user["id"]),
+        admin_username=admin_user["username"],
+        target_conversation_id=conversation_id_safe,
+        target_user_id=target_user_id,
+        justification=justification,
+        ticket_id=ticket_id,
+        ip_address=client_ip,
+        user_agent=user_agent,
+    )
+    rag_engine.db_messages.log_access_event(
+        username=admin_user["username"],
+        resource=f"conversation:{conversation_id_safe}",
+        action="admin_audit_read",
+        allowed=True,
+        client_ip=client_ip,
+    )
+    logger.info(
+        "AUDIT admin_conversation_access | timestamp=%s | admin_id=%s | admin=%s | "
+        "target_conv=%s | target_user_id=%s | ticket=%s | ip=%s | ua=%s",
+        datetime.now(timezone.utc).isoformat(),
+        admin_user.get("id"),
+        admin_user["username"],
+        conversation_id_safe,
+        target_user_id,
+        ticket_id,
+        client_ip,
+        (user_agent or "")[:120],
+    )
+
+    messages = rag_engine.db_messages.get_conversation_messages_admin(conversation_id_safe)
+    pii_masked = not ALLOW_PII_UNMASKED_AUDIT
+    if pii_masked:
+        messages = mask_pii_in_messages(messages)
+
+    return {
+        "status": "ok",
+        "conversation": {
+            "id": record["id"],
+            "title": record.get("title"),
+            "owner_user_id": target_user_id,
+            "created_at": record.get("created_at"),
+            "updated_at": record.get("updated_at"),
+        },
+        "messages": messages,
+        "pii_masked": pii_masked,
+    }
+
 
 @app.post("/api/conversations/{conversation_id}/title")
 @limiter.limit("30/minute")
@@ -1764,28 +2532,14 @@ async def update_conversation_title(
     client_ip = _get_client_ip(request)
     username = user["username"]
 
-    conversation_id_safe = str(conversation_id).strip()[:255]
     try:
-        owner_id = rag_engine.db_messages.get_conversation_owner_id(conversation_id_safe)
-        owns_conversation = bool(
-            owner_id and hmac.compare_digest(str(owner_id), str(user["id"]))
-        )
-        updated = (
-            rag_engine.db_messages.update_conversation_title(
-                conversation_id_safe, title, username
-            )
-            if owns_conversation
-            else False
-        )
-        rag_engine.db_messages.log_access_event(
-            username=username, resource=f"conversation:{conversation_id_safe}",
-            action="update_title", allowed=bool(updated), client_ip=client_ip
+        conversation_id_safe = _validate_conversation_uuid(conversation_id)
+        _assert_conversation_ownership(conversation_id_safe, user, client_ip, action="update_title")
+
+        updated = rag_engine.db_messages.update_conversation_title(
+            conversation_id_safe, title, username
         )
         if not updated:
-            logger.warning(
-                f"Intento de renombrar conversación ajena/inexistente '{conversation_id_safe}' "
-                f"por usuario '{username}' (posible IDOR)"
-            )
             raise HTTPException(status_code=404, detail="Conversación no encontrada.")
         return {"status": "ok", "message": "Título actualizado"}
     except HTTPException:

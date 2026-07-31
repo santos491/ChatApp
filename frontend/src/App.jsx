@@ -198,16 +198,16 @@ export default function App() {
     const username = auth.username.trim();
     const password = auth.password.trim();
     
-    if (!username || !password || username.length < 3 || password.length < 8) {
+    if (!username || !password || username.length < 3 || password.length < (auth.isRegistering ? 12 : 8)) {
       setAuthField('error', 'Acceso denegado.');
       return;
     }
 
-    // Registro exige mayor complejidad de contraseña (backend lo valida igualmente).
+    // Registro exige contraseña fuerte (backend lo valida igualmente).
     if (auth.isRegistering) {
-      const categories = [/[A-Z]/, /[a-z]/, /\d/, /[^A-Za-z0-9]/].filter((re) => re.test(password)).length;
-      if (categories < 3) {
-        setAuthField('error', 'La contraseña debe incluir al menos 3 de: mayúsculas, minúsculas, números y símbolos.');
+      const required = [/[A-Z]/, /[a-z]/, /\d/, /[^A-Za-z0-9]/];
+      if (!required.every((re) => re.test(password))) {
+        setAuthField('error', 'La contraseña debe tener al menos 12 caracteres e incluir mayúsculas, minúsculas, números y símbolos.');
         return;
       }
       if (!auth.email.trim()) {
@@ -216,12 +216,12 @@ export default function App() {
       }
     }
 
-    if (!auth.isRegistering && !auth.altchaPayload) {
+    if (!auth.altchaPayload) {
       setAuthField('error', 'Marca la verificación anti-bot antes de continuar.');
       return;
     }
     
-    const endpoint = auth.isRegistering ? 'register' : 'auth/login';
+    const endpoint = auth.isRegistering ? 'auth/register' : 'auth/login';
     try {
       const controller = new AbortController();
       const timeoutId = setTimeout(() => controller.abort(), 10000);
@@ -237,6 +237,7 @@ export default function App() {
           ...(auth.isRegistering ? {
             email: auth.email.trim().toLowerCase(),
             website: auth.website || '',
+            altcha: auth.altchaPayload,
           } : {
             altcha: auth.altchaPayload,
           }),
@@ -392,14 +393,41 @@ export default function App() {
       const timeoutId = setTimeout(() => controller.abort(), CHAT_TIMEOUT_MS);
 
       let assistantText = '';
+      const syncConversationId = (nextId) => {
+        if (!nextId) return;
+        setChat((prev) => {
+          if (prev.activeId === nextId) return prev;
+          return {
+            ...prev,
+            activeId: nextId,
+            conversations: prev.conversations.map((conv) =>
+              conv.id === prev.activeId ? { ...conv, id: nextId } : conv
+            ),
+          };
+        });
+      };
+
       await consumeChatStream(
         {
           username: auth.username.toLowerCase() || 'user',
           question: msg.content,
-          conversation_id: chat.activeId.toString(),
+          conversation_id: chat.activeId?.toString() || null,
         },
         {
           signal: controller.signal,
+          onMeta: (meta) => syncConversationId(meta?.conversation_id),
+          onDone: (conversationId) => syncConversationId(conversationId),
+          onError: (message) => {
+            assistantText = message;
+            updateConv((c) => {
+              const msgs = [...c.messages];
+              const last = msgs.length - 1;
+              if (last >= 0 && msgs[last].role === 'assistant') {
+                msgs[last] = { ...msgs[last], content: message };
+              }
+              return { messages: capMessages(msgs), messagesLoaded: true };
+            });
+          },
           onToken: (token) => {
             assistantText += token;
             updateConv((c) => {
@@ -654,7 +682,7 @@ export default function App() {
           {auth.isRegistering && (
             <input type="email" required value={auth.email} onChange={(e) => setAuthField('email', e.target.value)} placeholder="Correo electrónico" className={tw.input} />
           )}
-          {!auth.isRegistering && !auth.pendingVerification && (
+          {!auth.pendingVerification && (
             <div ref={authAltchaHostRef}>
               <AltchaWidget
                 challengeUrl="/api/altcha-challenge"
@@ -688,7 +716,7 @@ export default function App() {
           />
           {auth.isRegistering && (
             <p className="text-[11px] text-[#64748b] -mt-2">
-              Mínimo 8 caracteres, incluyendo al menos 3 de: mayúsculas, minúsculas, números y símbolos.
+              Mínimo 12 caracteres, con mayúsculas, minúsculas, números y símbolos.
             </p>
           )}
             </>

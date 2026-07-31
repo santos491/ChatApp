@@ -105,6 +105,37 @@ class DatabaseManager:
                     timestamp DATETIME DEFAULT CURRENT_TIMESTAMP
                 )
             """)
+            # Auditoría inmutable de accesos administrativos a conversaciones ajenas.
+            conn.execute("""
+                CREATE TABLE IF NOT EXISTS conversation_audit_log (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    admin_id TEXT NOT NULL,
+                    admin_username TEXT NOT NULL,
+                    target_conversation_id TEXT NOT NULL,
+                    target_user_id TEXT,
+                    justification TEXT NOT NULL,
+                    ticket_id TEXT,
+                    ip_address TEXT,
+                    user_agent TEXT,
+                    timestamp DATETIME DEFAULT CURRENT_TIMESTAMP
+                )
+            """)
+            # Auditoría inmutable de ciclo de vida de cuentas privilegiadas (solo INSERT).
+            conn.execute("""
+                CREATE TABLE IF NOT EXISTS security_audit_log (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    event_type TEXT NOT NULL,
+                    actor_user_id TEXT NOT NULL,
+                    actor_username TEXT NOT NULL,
+                    target_user_id TEXT,
+                    target_username TEXT,
+                    ip_address TEXT,
+                    user_agent TEXT,
+                    status TEXT NOT NULL,
+                    details TEXT,
+                    timestamp DATETIME DEFAULT CURRENT_TIMESTAMP
+                )
+            """)
             # Migración de esquema para versiones anteriores de la tabla users
             cursor = conn.cursor()
             cursor.execute("PRAGMA table_info(users)")
@@ -709,14 +740,30 @@ class DatabaseManager:
         user = self.get_user(username)
         if not user:
             return []
+        return self.get_user_conversations_by_user_id(user["id"])
+
+    def get_user_conversations_by_user_id(self, user_id: str):
+        """Lista conversaciones filtrando estrictamente por user_id (JWT subject)."""
+        if not user_id:
+            return []
         with self._get_connection() as conn:
             cursor = conn.cursor()
             cursor.execute(
                 "SELECT id, title, created_at, updated_at FROM conversations "
                 "WHERE user_id = ? ORDER BY updated_at DESC",
-                (user["id"],)
+                (str(user_id),)
             )
             return [{"id": row[0], "title": row[1], "created_at": row[2], "updated_at": row[3]} for row in cursor.fetchall()]
+
+    def _get_conversation_pk_by_user_id(self, conn, user_id: str, conversation_id: str) -> Optional[int]:
+        """Resuelve la PK solo si la conversación pertenece al user_id indicado."""
+        if not user_id:
+            return None
+        row = conn.execute(
+            "SELECT pk FROM conversations WHERE user_id = ? AND id = ?",
+            (str(user_id), conversation_id),
+        ).fetchone()
+        return row[0] if row else None
 
     def get_conversation_messages(self, conversation_id: str, username: str):
         """
@@ -724,14 +771,57 @@ class DatabaseManager:
         conversación no pertenece a 'username' (o no existe), devuelve una lista vacía en
         vez de datos de otro usuario (corrige IDOR, CWE-639).
         """
+        username = (username or "").strip().lower()
+        user = self.get_user(username)
+        if not user:
+            return []
+        return self.get_conversation_messages_for_user_id(conversation_id, user["id"])
+
+    def get_conversation_messages_for_user_id(self, conversation_id: str, user_id: str):
+        """Obtiene mensajes solo si la conversación pertenece al user_id autenticado."""
         with self._get_connection() as conn:
-            conv_pk = self._get_conversation_pk(conn, username, conversation_id)
+            conv_pk = self._get_conversation_pk_by_user_id(conn, user_id, conversation_id)
             if conv_pk is None:
                 return []
             cursor = conn.cursor()
             cursor.execute(
                 "SELECT role, content FROM chat_messages WHERE conversation_pk = ? ORDER BY id",
-                (conv_pk,)
+                (conv_pk,),
+            )
+            return [{"role": r[0], "content": r[1]} for r in cursor.fetchall()]
+
+    def get_conversation_record(self, conversation_id: str) -> Optional[dict]:
+        """Metadatos de una conversación (sin mensajes). Uso interno / auditoría admin."""
+        with self._get_connection() as conn:
+            row = conn.execute(
+                "SELECT id, user_id, username, title, created_at, updated_at "
+                "FROM conversations WHERE id = ? LIMIT 1",
+                (conversation_id,),
+            ).fetchone()
+            if not row:
+                return None
+            return {
+                "id": row[0],
+                "user_id": row[1],
+                "username": row[2],
+                "title": row[3],
+                "created_at": row[4],
+                "updated_at": row[5],
+            }
+
+    def get_conversation_messages_admin(self, conversation_id: str):
+        """Obtiene mensajes por ID de conversación — solo vía flujo de auditoría admin."""
+        with self._get_connection() as conn:
+            row = conn.execute(
+                "SELECT pk FROM conversations WHERE id = ? LIMIT 1",
+                (conversation_id,),
+            ).fetchone()
+            if not row:
+                return []
+            cursor = conn.cursor()
+            cursor.execute(
+                "SELECT role, content FROM chat_messages WHERE conversation_pk = ? ORDER BY id",
+                (row[0],),
             )
             return [{"role": r[0], "content": r[1]} for r in cursor.fetchall()]
 
@@ -782,6 +872,40 @@ class DatabaseManager:
         except Exception as e:
             logger.error(f"No se pudo registrar evento de auditoría de acceso: {e}")
 
+    def log_conversation_audit_access(
+        self,
+        *,
+        admin_id: str,
+        admin_username: str,
+        target_conversation_id: str,
+        target_user_id: str,
+        justification: str,
+        ticket_id: str = None,
+        ip_address: str = None,
+        user_agent: str = None,
+    ) -> None:
+        """Registro inmutable de acceso administrativo a conversación de terceros."""
+        try:
+            with self._get_connection() as conn:
+                conn.execute(
+                    "INSERT INTO conversation_audit_log "
+                    "(admin_id, admin_username, target_conversation_id, target_user_id, "
+                    "justification, ticket_id, ip_address, user_agent) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                    (
+                        admin_id,
+                        admin_username,
+                        target_conversation_id,
+                        target_user_id,
+                        justification,
+                        ticket_id,
+                        ip_address,
+                        (user_agent or "")[:512],
+                    ),
+                )
+        except Exception as e:
+            logger.error("No se pudo registrar auditoría de conversación: %s", e)
+
     def get_access_audit_log(self, limit: int = 100, only_denied: bool = False):
         query = "SELECT id, username, resource, action, allowed, client_ip, timestamp FROM access_audit_log"
         if only_denied:
@@ -792,6 +916,74 @@ class DatabaseManager:
             cursor.execute(query, (limit,))
             return [
                 {"id": r[0], "username": r[1], "resource": r[2], "action": r[3], "allowed": bool(r[4]), "client_ip": r[5], "timestamp": r[6]}
+                for r in cursor.fetchall()
+            ]
+
+    def log_security_audit_event(
+        self,
+        *,
+        event_type: str,
+        actor_user_id: str,
+        actor_username: str,
+        status: str,
+        target_user_id: str = None,
+        target_username: str = None,
+        ip_address: str = None,
+        user_agent: str = None,
+        details: str = None,
+    ) -> None:
+        """Registro inmutable (solo INSERT) de eventos de seguridad sobre cuentas privilegiadas."""
+        try:
+            with self._get_connection() as conn:
+                conn.execute(
+                    "INSERT INTO security_audit_log "
+                    "(event_type, actor_user_id, actor_username, target_user_id, target_username, "
+                    "ip_address, user_agent, status, details) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    (
+                        event_type,
+                        actor_user_id,
+                        actor_username,
+                        target_user_id,
+                        target_username,
+                        ip_address,
+                        (user_agent or "")[:512],
+                        status,
+                        details,
+                    ),
+                )
+        except Exception as e:
+            logger.error("No se pudo registrar evento de auditoría de seguridad: %s", e)
+
+    def get_security_audit_log(self, limit: int = 100, event_type: str = None):
+        query = (
+            "SELECT id, event_type, actor_user_id, actor_username, target_user_id, "
+            "target_username, ip_address, user_agent, status, details, timestamp "
+            "FROM security_audit_log"
+        )
+        params: list = []
+        if event_type:
+            query += " WHERE event_type = ?"
+            params.append(event_type)
+        query += " ORDER BY id DESC LIMIT ?"
+        params.append(limit)
+        with self._get_connection() as conn:
+            cursor = conn.cursor()
+            cursor.execute(query, params)
+            return [
+                {
+                    "id": r[0],
+                    "event_type": r[1],
+                    "actor_user_id": r[2],
+                    "actor_username": r[3],
+                    "target_user_id": r[4],
+                    "target_username": r[5],
+                    "ip_address": r[6],
+                    "user_agent": r[7],
+                    "status": r[8],
+                    "details": r[9],
+                    "timestamp": r[10],
+                }
                 for r in cursor.fetchall()
             ]
 
