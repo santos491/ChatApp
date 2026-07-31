@@ -67,6 +67,8 @@ services:
       CAPTCHA_SECRET_KEY: ${CAPTCHA_SECRET_KEY:-}
       TURNSTILE_SKIP_VERIFY: ${TURNSTILE_SKIP_VERIFY:-false}
       CAPTCHA_VERIFY_URL: ${CAPTCHA_VERIFY_URL:-https://challenges.cloudflare.com/turnstile/v0/siteverify}
+      ALTCHA_HMAC_KEY: ${ALTCHA_HMAC_KEY:?ALTCHA_HMAC_KEY must be set to a strong random value}
+      ALTCHA_SKIP_VERIFY: ${ALTCHA_SKIP_VERIFY:-false}
       SMTP_HOST: ${SMTP_HOST:-}
       SMTP_PORT: ${SMTP_PORT:-587}
       SMTP_FROM: ${SMTP_FROM:-}

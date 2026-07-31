@@ -63,7 +63,14 @@ os.environ.setdefault("LLM_MODEL", LLM_MODEL)
 os.environ.setdefault("EMBEDDING_MODEL", "nomic-embed-text:latest")
 
 # Importamos tu infraestructura nativa existente
+# Importamos tu infraestructura nativa existente
 from rag_engine import RAGEngine
+from altcha_captcha import (
+    ALTCHA_CLIENT_MESSAGES,
+    build_altcha_challenge,
+    validate_altcha_production_config,
+    verify_altcha,
+)
 
 # H-02: CSP connect-src estricta en producción; localhost solo en desarrollo local.
 _APP_ENV = os.getenv("APP_ENV", "production").lower()
@@ -328,12 +335,12 @@ async def validation_exception_handler(request: Request, exc: RequestValidationE
             content={"detail": _LOGIN_FAILURE_DETAIL},
         )
     if request.url.path in ("/api/register", "/api/auth/register"):
-        missing_captcha = any(
-            err.get("loc") == ("body", "captcha_token")
+        missing_altcha = any(
+            err.get("loc") == ("body", "altcha")
             and err.get("type") in ("value_error.missing", "missing")
             for err in exc.errors()
         )
-        if missing_captcha:
+        if missing_altcha:
             return JSONResponse(
                 status_code=400,
                 content={"detail": "Token de verificación anti-bot requerido."},
@@ -374,7 +381,7 @@ async def http_exception_handler(request: Request, exc: HTTPException):
         request.url.path in ("/api/register", "/api/auth/register")
         and exc.status_code == 400
         and isinstance(exc.detail, str)
-        and exc.detail in _REGISTER_CAPTCHA_CLIENT_MESSAGES
+        and exc.detail in (_REGISTER_CAPTCHA_CLIENT_MESSAGES | ALTCHA_CLIENT_MESSAGES)
     ):
         return JSONResponse(status_code=400, content={"detail": exc.detail})
     if request.url.path in _LOGIN_PATHS and exc.status_code == 401:
@@ -390,6 +397,7 @@ async def unhandled_exception_handler(request: Request, exc: Exception):
     return JSONResponse(status_code=500, content={"detail": "Error interno."})
 
 _validate_turnstile_production_config()
+validate_altcha_production_config()
 
 MAX_FILE_SIZE = 10 * 1024 * 1024  # 10 MB
 ALLOWED_FILE_TYPES = {".xlsx", ".xls", ".pdf", ".txt", ".md", ".csv"}
@@ -500,6 +508,7 @@ app.state.limiter = limiter
 class AuthRequest(BaseModel):
     username: str = Field(..., min_length=3, max_length=255)
     password: str = Field(..., min_length=8, max_length=255)
+    altcha: Optional[str] = Field(default=None, max_length=65536)
     
     @validator("username")
     def username_alphanumeric(cls, v):
@@ -524,7 +533,7 @@ class RegisterRequest(AuthRequest):
     """
     website: Optional[str] = Field(default="", max_length=255)  # honeypot anti-bot
     email: str = Field(..., min_length=5, max_length=254)
-    captcha_token: Optional[str] = Field(default=None, max_length=4096)
+    altcha: Optional[str] = Field(default=None, max_length=65536)
 
     @validator("email")
     def valid_email(cls, v):
@@ -549,6 +558,7 @@ class ChatRequest(BaseModel):
     username: Optional[str] = Field(default=None, max_length=255)
     question: str = Field(..., min_length=1, max_length=5000)
     conversation_id: Optional[str] = Field(default=None, max_length=64)
+    altcha: Optional[str] = Field(default=None, max_length=65536)
 
 class VerifyEmailRequest(BaseModel):
     email: str = Field(..., min_length=5, max_length=254)
@@ -591,61 +601,10 @@ def sanitize_error(error: Exception) -> str:
 
 async def _verify_captcha(token: Optional[str], client_ip: str) -> tuple[bool, str]:
     """
-    Verifica el token de Cloudflare Turnstile en servidor.
+    Verifica el payload ALTCHA enviado por el widget (campo `altcha`).
     Retorna (éxito, mensaje_de_error).
-    En producción exige secret real y validación estricta contra Cloudflare.
-    En desarrollo/pruebas permite omitir cuando no hay secret o se usan claves de prueba.
     """
-    normalized_token = (token or "").strip()
-
-    if _should_bypass_turnstile(normalized_token or None):
-        return True, ""
-
-    if not normalized_token:
-        return False, "Token de verificación anti-bot requerido."
-
-    secret = _get_turnstile_secret()
-    if not secret or _is_turnstile_secret_placeholder(secret):
-        logger.error(
-            "TURNSTILE_SECRET_KEY no configurada o es placeholder en APP_ENV=%s",
-            _APP_ENV,
-        )
-        return False, "Verificación anti-bot no disponible. Contacte al administrador."
-    if not _is_non_production_env() and _is_turnstile_test_secret(secret):
-        logger.error(
-            "TURNSTILE_SECRET_KEY de prueba rechazada en APP_ENV=production (IP hash=%s)",
-            hash_identifier(client_ip),
-        )
-        return False, "Verificación anti-bot no disponible. Contacte al administrador."
-
-    verify_url = os.getenv(
-        "CAPTCHA_VERIFY_URL",
-        "https://challenges.cloudflare.com/turnstile/v0/siteverify",
-    )
-    try:
-        async with httpx.AsyncClient(timeout=REQUEST_TIMEOUT_SECONDS) as client:
-            response = await client.post(
-                verify_url,
-                data={"secret": secret, "response": normalized_token, "remoteip": client_ip},
-            )
-        response.raise_for_status()
-        result = response.json()
-        if result.get("success") is True:
-            return True, ""
-        error_codes = result.get("error-codes") or []
-        logger.warning(
-            "Turnstile rechazado en %s (IP hash=%s, error-codes=%s)",
-            _APP_ENV,
-            hash_identifier(client_ip),
-            error_codes,
-        )
-        return False, "Verificación anti-bot inválida o expirada. Inténtelo de nuevo."
-    except httpx.HTTPError:
-        logger.exception("Error de red verificando Turnstile (APP_ENV=%s)", _APP_ENV)
-        return False, "No se pudo verificar el CAPTCHA. Inténtelo más tarde."
-    except ValueError:
-        logger.exception("Respuesta inválida de Turnstile (APP_ENV=%s)", _APP_ENV)
-        return False, "No se pudo verificar el CAPTCHA. Inténtelo más tarde."
+    return await verify_altcha(token, client_ip)
 
 def _send_verification_email(recipient: str, code: str) -> None:
     host = os.getenv("SMTP_HOST")
@@ -671,6 +630,20 @@ def _send_verification_email(recipient: str, code: str) -> None:
         smtp.send_message(message)
 
 # --- ENDPOINTS DE AUTENTICACIÓN (Conexión directa a tu SQLite) ---
+@app.get("/api/altcha-challenge")
+@limiter.limit("120/minute")
+async def altcha_challenge_endpoint(request: Request):
+    """Genera un reto HMAC para el widget ALTCHA (proof-of-work en cliente)."""
+    try:
+        return build_altcha_challenge()
+    except RuntimeError:
+        logger.error("No se pudo generar reto ALTCHA: ALTCHA_HMAC_KEY ausente o inválida")
+        raise HTTPException(
+            status_code=503,
+            detail="Verificación anti-bot no disponible. Contacte al administrador.",
+        )
+
+
 async def _register_handler(request: Request, payload: RegisterRequest):
     """
     Registra al operador de soporte en la tabla de usuarios.
@@ -708,12 +681,6 @@ async def _register_handler(request: Request, payload: RegisterRequest):
                     f"(IP hash={hash_identifier(client_ip)})"
                 )
                 raise HTTPException(status_code=403, detail="Acceso denegado.")
-
-        captcha_ok, captcha_error = await _verify_captcha(payload.captcha_token, client_ip)
-        if not captcha_ok:
-            REGISTER_ATTEMPT_TRACKER.record(register_key, False)
-            REGISTER_ATTEMPT_TRACKER.record(email_key, False)
-            raise HTTPException(status_code=400, detail=captcha_error)
 
         role = 'admin' if is_bootstrap else 'user'
         exito = rag_engine.db_messages.register_user(
@@ -773,6 +740,10 @@ async def _login_handler(request: Request, payload: AuthRequest):
     client_ip = _get_client_ip(request)
     lockout_key, user_lockout_key = _auth_login_key(client_ip, payload.username)
     try:
+        altcha_ok, altcha_error = await verify_altcha(payload.altcha, client_ip)
+        if not altcha_ok:
+            raise HTTPException(status_code=400, detail=altcha_error)
+
         if (
             LOGIN_ATTEMPT_TRACKER.is_locked_out(lockout_key)
             or LOGIN_ATTEMPT_TRACKER.is_locked_out(user_lockout_key)
@@ -1300,6 +1271,7 @@ async def chat_endpoint(
     """
     try:
         authenticated_username = authenticated_user["username"]
+
         conversation_id = _resolve_conversation_id(
             chat_request.conversation_id,
             authenticated_user,
@@ -1391,6 +1363,7 @@ async def chat_stream_endpoint(
 ):
     """Chat con streaming SSE — evita timeout 524 en túneles Cloudflare."""
     authenticated_username = authenticated_user["username"]
+
     conversation_id = _resolve_conversation_id(
         chat_request.conversation_id,
         authenticated_user,

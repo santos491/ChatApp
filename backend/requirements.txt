@@ -16,3 +16,4 @@ redis>=5.0.0
 PyJWT>=2.8.1
 python-dotenv>=1.0.0
 python-multipart>=0.0.6
+altcha>=2.0.0

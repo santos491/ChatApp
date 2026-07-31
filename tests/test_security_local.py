@@ -13,6 +13,9 @@ _TEMP_DIR = tempfile.TemporaryDirectory()
 _BACKEND_DIR = Path(__file__).resolve().parents[1] / "backend"
 sys.path.insert(0, str(_BACKEND_DIR))
 os.environ["JWT_SECRET"] = "local-test-secret-with-at-least-32-characters"
+os.environ["APP_ENV"] = "development"
+os.environ["ALTCHA_HMAC_KEY"] = "local-test-altcha-hmac-key-32chars-min"
+os.environ["ALTCHA_SKIP_VERIFY"] = "true"
 os.environ["SQLITE_DB_PATH"] = str(Path(_TEMP_DIR.name) / "security.db")
 os.environ["CHROMA_PERSIST_DIRECTORY"] = str(Path(_TEMP_DIR.name) / "chroma")
 os.environ["TEMP_UPLOAD_DIR"] = str(Path(_TEMP_DIR.name) / "uploads")
@@ -89,14 +92,16 @@ def test_headers_docs_prompt_filter_and_idor() -> None:
         }
 
 
-def test_registration_requires_email_verification_and_captcha(monkeypatch) -> None:
+def test_registration_requires_email_verification(monkeypatch) -> None:
     sent_codes: list[tuple[str, str]] = []
 
-    async def valid_captcha(token: str, client_ip: str) -> bool:
-        return token == "valid-captcha-token" and bool(client_ip)
+    async def valid_altcha(token: str | None, client_ip: str) -> tuple[bool, str]:
+        if token == "valid-altcha-payload" and client_ip:
+            return True, ""
+        return False, "Verificación anti-bot requerida."
 
     monkeypatch.setattr(server, "ALLOW_PUBLIC_REGISTRATION", True)
-    monkeypatch.setattr(server, "_verify_captcha", valid_captcha)
+    monkeypatch.setattr(server, "verify_altcha", valid_altcha)
     monkeypatch.setattr(
         server,
         "_send_verification_email",
@@ -111,7 +116,6 @@ def test_registration_requires_email_verification_and_captcha(monkeypatch) -> No
                 "username": "pending_user",
                 "password": "Strong!Pass3",
                 "email": "pending@example.test",
-                "captcha_token": "valid-captcha-token",
                 "website": "",
             },
         )
@@ -121,7 +125,11 @@ def test_registration_requires_email_verification_and_captcha(monkeypatch) -> No
 
         login_before_verification = client.post(
             "/api/login",
-            json={"username": "pending_user", "password": "Strong!Pass3"},
+            json={
+                "username": "pending_user",
+                "password": "Strong!Pass3",
+                "altcha": "valid-altcha-payload",
+            },
         )
         assert login_before_verification.status_code == 401
 
@@ -133,6 +141,10 @@ def test_registration_requires_email_verification_and_captcha(monkeypatch) -> No
 
         login_after_verification = client.post(
             "/api/login",
-            json={"username": "pending_user", "password": "Strong!Pass3"},
+            json={
+                "username": "pending_user",
+                "password": "Strong!Pass3",
+                "altcha": "valid-altcha-payload",
+            },
         )
         assert login_after_verification.status_code == 200

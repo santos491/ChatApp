@@ -5,7 +5,6 @@ import gc
 import logging
 import re
 from typing import List, Tuple, Optional, Generator
-import numpy as np
 import requests
 from langchain_ollama import ChatOllama
 from langchain_chroma import Chroma
@@ -259,59 +258,66 @@ class RAGEngine:
             relevant_docs.extend(inventory_results)
             context = "\n\n".join([doc.page_content for doc in inventory_results])
 
-        # 2b. Detectar y ejecutar búsquedas por atributos (omitir si la pregunta incluye SKU)
-        attribute_search_info = None if self._has_sku_in_question(question) else self._detect_attribute_search(question, chat_history)
-        if attribute_search_info:
-            yield {"type": "phase", "content": f"🎯 Ejecutando búsqueda de atributos: {attribute_search_info['type']}..."}
-            attribute_results = self._execute_attribute_search(attribute_search_info)
-            if attribute_results:
-                attribute_results = self._filter_untrusted_context(
-                    attribute_results,
-                    lambda doc: doc.page_content,
-                    "atributos",
-                )
-                relevant_docs.extend(attribute_results)
-                attribute_context = "\n\n".join([doc.page_content for doc in attribute_results])
-                context = (
-                    f"{context}\n\n---\n\n{attribute_context}" if context else attribute_context
-                )
-        
-        # 2c. Búsqueda vectorial (siempre intentar, independiente del inventario SQLite)
-        yield {"type": "phase", "content": "🔍 Consultando Base de Datos Vectorial ChromaDB..."}
-        retrieval_threshold = min(RETRIEVAL_SIMILARITY_THRESHOLD, 0.1)
-        retrieved_docs = self._safe_vector_retrieve(
-            question, k=RETRIEVAL_TOP_K, threshold=retrieval_threshold
-        )
-        if retrieved_docs:
-            retrieved_docs = self._filter_untrusted_context(
-                retrieved_docs,
-                lambda doc: doc.page_content,
-                "vector-store",
+        # Ruta rápida: SQLite ya resolvió la consulta de catálogo (p. ej. "¿tienes foco smart?").
+        # Omite embeddings, ChromaDB y Excel redundantes para evitar timeouts en CPU.
+        fast_catalog_path = bool(inventory_results) and not self._is_generic_or_greeting(question)
+
+        # 2b. Búsquedas por atributos (más caro, categorías…) — solo si no hay hit directo en inventario
+        if not fast_catalog_path and not self._has_sku_in_question(question):
+            attribute_search_info = self._detect_attribute_search(question, chat_history)
+            if attribute_search_info:
+                yield {"type": "phase", "content": f"🎯 Ejecutando búsqueda de atributos: {attribute_search_info['type']}..."}
+                attribute_results = self._execute_attribute_search(attribute_search_info)
+                if attribute_results:
+                    attribute_results = self._filter_untrusted_context(
+                        attribute_results,
+                        lambda doc: doc.page_content,
+                        "atributos",
+                    )
+                    relevant_docs.extend(attribute_results)
+                    attribute_context = "\n\n".join([doc.page_content for doc in attribute_results])
+                    context = (
+                        f"{context}\n\n---\n\n{attribute_context}" if context else attribute_context
+                    )
+
+        # 2c. Búsqueda vectorial — respaldo cuando SQLite no encontró coincidencias
+        if not fast_catalog_path:
+            yield {"type": "phase", "content": "🔍 Consultando Base de Datos Vectorial ChromaDB..."}
+            retrieval_threshold = min(RETRIEVAL_SIMILARITY_THRESHOLD, 0.1)
+            retrieved_docs = self._safe_vector_retrieve(
+                question, k=RETRIEVAL_TOP_K, threshold=retrieval_threshold
             )
-            vector_context = self._format_vector_docs(retrieved_docs)
-            context = f"{context}\n\n---\n\n{vector_context}" if context else vector_context
-            relevant_docs = self._merge_docs_dedup(relevant_docs, retrieved_docs)
-        
-        # 2d. Búsqueda en tablas Excel estructuradas
-        yield {"type": "phase", "content": "📊 Consultando tablas de Excel importadas..."}
-        excel_rows = self.db_messages.query_excel_rows(question, limit=5)
-        excel_rows = self._filter_untrusted_context(
-            excel_rows,
-            lambda row: row.get("row_text", ""),
-            "excel",
-        )
-        if excel_rows:
-            excel_context = "\n\n".join([
-                f"[Excel: {row['source']}] {row['row_text']}" for row in excel_rows
-            ])
-            context = f"{excel_context}\n\n---\n\n{context}" if context else excel_context
-            relevant_docs.extend([
-                Document(page_content=row['row_text'], metadata={
-                    'source': row['source'],
-                    'chunk_id': 'excel'
-                })
-                for row in excel_rows
-            ])
+            if retrieved_docs:
+                retrieved_docs = self._filter_untrusted_context(
+                    retrieved_docs,
+                    lambda doc: doc.page_content,
+                    "vector-store",
+                )
+                vector_context = self._format_vector_docs(retrieved_docs)
+                context = f"{context}\n\n---\n\n{vector_context}" if context else vector_context
+                relevant_docs = self._merge_docs_dedup(relevant_docs, retrieved_docs)
+
+        # 2d. Excel — respaldo cuando no hubo hit rápido en inventario
+        if not fast_catalog_path:
+            yield {"type": "phase", "content": "📊 Consultando tablas de Excel importadas..."}
+            excel_rows = self.db_messages.query_excel_rows(question, limit=5)
+            excel_rows = self._filter_untrusted_context(
+                excel_rows,
+                lambda row: row.get("row_text", ""),
+                "excel",
+            )
+            if excel_rows:
+                excel_context = "\n\n".join([
+                    f"[Excel: {row['source']}] {row['row_text']}" for row in excel_rows
+                ])
+                context = f"{excel_context}\n\n---\n\n{context}" if context else excel_context
+                relevant_docs.extend([
+                    Document(page_content=row['row_text'], metadata={
+                        'source': row['source'],
+                        'chunk_id': 'excel'
+                    })
+                    for row in excel_rows
+                ])
         
         if self._is_generic_or_greeting(question):
             context = (
@@ -337,14 +343,13 @@ class RAGEngine:
 
         self.db_messages.save_message(conversation_id, "user", question, username=username)
 
-        # 4. Inferencia / Detección de Herramientas
-        yield {"type": "phase", "content": "🤖 Evaluando ejecuciones lógicas en el LLM..."}
-        
+        # 4. Inferencia — una sola pasada al LLM; tools solo si la pregunta lo requiere
         try:
-            response = self.llm.bind_tools(OLLAMA_TOOLS_DEFINITIONS).invoke(messages_ollama)
-            tool_calls = getattr(response, "tool_calls", None) or []
+            if self._may_need_tools(question):
+                yield {"type": "phase", "content": "🤖 Evaluando ejecuciones lógicas en el LLM..."}
+                response = self.llm.bind_tools(OLLAMA_TOOLS_DEFINITIONS).invoke(messages_ollama)
+                tool_calls = getattr(response, "tool_calls", None) or []
 
-            if tool_calls:
                 for tool in tool_calls:
                     func_name = getattr(tool, "name", None)
                     arguments = getattr(tool, "args", None) or {}
@@ -477,90 +482,47 @@ class RAGEngine:
     def _has_sku_in_question(self, question: str) -> bool:
         return bool(re.search(r'\b[A-Z][A-Z0-9]*-\d+\b', (question or "").upper()))
 
+    def _may_need_tools(self, question: str) -> bool:
+        """True solo para consultas que requieren herramientas (garantía, citas, repuestos)."""
+        q = (question or "").lower()
+        tool_signals = (
+            "garantía", "garantia", "numero de serie", "número de serie",
+            "visita técnica", "visita tecnica", "agendar", "cita técnica", "cita tecnica",
+            "repuesto", "pieza de repuesto",
+        )
+        return any(signal in q for signal in tool_signals)
+
     def _detect_attribute_search(self, question: str, chat_history: str) -> Optional[dict]:
-        """
-        Detecta si la pregunta es una búsqueda por atributos usando embeddings + palabras clave.
-        Maneja variaciones semánticas robustamente.
-        """
+        """Detecta búsquedas por atributos (precio, categoría, disponibilidad) vía keywords."""
         question_lower = question.lower()
-        
-        # Frases de referencia para cada tipo de búsqueda (incluye variaciones)
-        attribute_patterns = {
+
+        # Orden importa: frases más específicas primero; evitar 'tienes' suelto en consultas por SKU/producto.
+        patterns = {
             'most_expensive': [
-                'which is the most expensive',
-                'el producto más caro',
-                'cuál cuesta más',
-                'el de mayor precio',
-                'el más costoso',
-                'me muestres el precio más alto',
-                'el premium'
+                'más caro', 'mas caro', 'precio más alto', 'precio mas alto',
+                'el más costoso', 'el mas costoso', 'cuál cuesta más', 'cual cuesta mas',
             ],
             'cheapest': [
-                'which is the cheapest',
-                'el más barato',
-                'cuál cuesta menos',
-                'el de menor precio',
-                'el más económico',
-                'la mejor oferta'
+                'más barato', 'mas barato', 'precio más bajo', 'precio mas bajo',
+                'el más económico', 'el mas economico', 'cuál cuesta menos', 'cual cuesta menos',
             ],
             'available': [
-                'what is available',
-                'tienes disponible',
-                'está en stock',
-                'hay disponibilidad',
-                'qué hay disponible'
+                'tienes disponible', 'tienes en stock', 'hay disponible', 'hay en stock',
+                'qué hay disponible', 'que hay disponible', 'está en stock', 'esta en stock',
             ],
             'categories': [
-                'what products do you have',
-                'qué categorías tienes',
-                'cuáles productos vendes',
-                'qué me recomiendas'
-            ]
+                'qué categorías', 'que categorias', 'qué productos', 'que productos',
+                'cuáles productos', 'cuales productos', 'qué me recomiendas', 'que me recomiendas',
+            ],
         }
-        
-        # Intentar detección por embeddings
-        try:
-            question_embedding = self.embeddings.embed_query(question)
-            max_similarity = -1
-            best_search_type = None
-            
-            for search_type, reference_phrases in attribute_patterns.items():
-                for phrase in reference_phrases:
-                    try:
-                        phrase_embedding = self.embeddings.embed_query(phrase)
-                        # Similitud coseno
-                        similarity = np.dot(question_embedding, phrase_embedding) / (
-                            np.linalg.norm(question_embedding) * np.linalg.norm(phrase_embedding) + 1e-10
-                        )
-                        
-                        if similarity > max_similarity:
-                            max_similarity = similarity
-                            best_search_type = search_type
-                    except:
-                        pass
-            
-            # Si encontramos coincidencia por embeddings con threshold 0.65
-            if best_search_type and max_similarity > 0.65:
-                detected_type = best_search_type
-            else:
-                # Fallback a palabras clave exactas (evitar 'tienes' suelto: captura consultas por SKU)
-                patterns = {
-                    'most_expensive': ['más caro', 'mas caro', 'caro', 'costoso', 'precio más alto'],
-                    'cheapest': ['más barato', 'mas barato', 'barato', 'precio más bajo'],
-                    'available': ['disponible', 'en stock', 'hay disponible', 'tienes disponible', 'tienes en stock'],
-                    'categories': ['qué categorías', 'que categorias', 'qué productos', 'que productos', 'qué me recomiendas']
-                }
-                
-                detected_type = None
-                for search_type, keywords in patterns.items():
-                    if any(keyword in question_lower for keyword in keywords):
-                        detected_type = search_type
-                        break
-                
-                if not detected_type:
-                    return None
-        except Exception as e:
-            print(f"Error en embedding detection: {e}")
+
+        detected_type = None
+        for search_type, keywords in patterns.items():
+            if any(keyword in question_lower for keyword in keywords):
+                detected_type = search_type
+                break
+
+        if not detected_type:
             return None
         
         # Detectar categoría en historial o en la pregunta actual

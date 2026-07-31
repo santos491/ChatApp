@@ -4,8 +4,7 @@ import ProductAdmin from './ProductAdmin';
 import RoleManager from './RoleManager';
 import ExcelUploader from './ExcelUploader';
 import InventoryCRUD from './InventoryCRUD';
-import { Turnstile } from '@marsidev/react-turnstile';
-import { TURNSTILE_SITE_KEY, isTurnstileConfigured } from './config';
+import AltchaWidget, { resetAltchaWidget } from './components/AltchaWidget';
 import { apiFetch } from './services/apiClient';
 import { consumeChatStream } from './services/chatStream';
 import {
@@ -47,7 +46,7 @@ const tw = {
 export default function App() {
   const [auth, setAuth] = useState({
     isLoggedIn: false, username: '', password: '', email: '', website: '',
-    captchaToken: '', verificationCode: '', pendingVerification: false,
+    altchaPayload: '', verificationCode: '', pendingVerification: false,
     role: 'user', isRegistering: false, error: ''
   });
   const [admin, setAdmin] = useState({ users: [], section: 'roles', status: '', loading: false });
@@ -58,6 +57,7 @@ export default function App() {
   const [database, setDatabase] = useState({ chunks: [], search: '', loading: false, status: '' });
   const [ui, setUI] = useState({ view: 'chat', compactMode: false, uploadStatus: '', dbStats: { num_chunks: 0 }, mobileMenuOpen: false, showConversations: false });
   const chatEndRef = useRef(null);
+  const authAltchaHostRef = useRef(null);
 
   const activeConv = chat.conversations.find(c => c.id === chat.activeId) || chat.conversations[0];
   const updateConv = (updater) => setChat(p => ({ ...p, conversations: p.conversations.map(c => c.id === p.activeId ? { ...c, ...updater(c) } : c) }));
@@ -214,14 +214,11 @@ export default function App() {
         setAuthField('error', 'Indica un correo electrónico válido.');
         return;
       }
-      if (!isTurnstileConfigured()) {
-        setAuthField('error', 'El registro no está disponible: falta configurar la verificación anti-bot.');
-        return;
-      }
-      if (!auth.captchaToken) {
-        setAuthField('error', 'Completa la verificación anti-bot antes de registrarte.');
-        return;
-      }
+    }
+
+    if (!auth.isRegistering && !auth.altchaPayload) {
+      setAuthField('error', 'Marca la verificación anti-bot antes de continuar.');
+      return;
     }
     
     const endpoint = auth.isRegistering ? 'register' : 'auth/login';
@@ -237,12 +234,12 @@ export default function App() {
         body: JSON.stringify({
           username: username.toLowerCase(), 
           password,
-          // Honeypot anti-bot: campo oculto que solo un bot rellenaría (ver backend/security.py)
-          ...(auth.isRegistering && {
+          ...(auth.isRegistering ? {
             email: auth.email.trim().toLowerCase(),
-            captcha_token: auth.captchaToken,
-            website: auth.website || ''
-          })
+            website: auth.website || '',
+          } : {
+            altcha: auth.altchaPayload,
+          }),
         }) 
       });
       
@@ -250,13 +247,14 @@ export default function App() {
       clearTimeout(timeoutId);
       
       if (res.ok) {
+        resetAltchaWidget(authAltchaHostRef.current);
+        setAuthField('altchaPayload', '');
         if (auth.isRegistering) {
           setAuth(p => ({
             ...p,
             pendingVerification: true,
             isRegistering: false,
             password: '',
-            captchaToken: '',
             error: ''
           }));
         } else {
@@ -314,7 +312,7 @@ export default function App() {
     purgeLegacyChatStorage();
     setAuth({
       isLoggedIn: false, username: '', password: '', email: '', website: '',
-      captchaToken: '', verificationCode: '', pendingVerification: false,
+      altchaPayload: '', verificationCode: '', pendingVerification: false,
       role: 'user', isRegistering: false, error: ''
     });
     const initial = newConversation();
@@ -656,6 +654,27 @@ export default function App() {
           {auth.isRegistering && (
             <input type="email" required value={auth.email} onChange={(e) => setAuthField('email', e.target.value)} placeholder="Correo electrónico" className={tw.input} />
           )}
+          {!auth.isRegistering && !auth.pendingVerification && (
+            <div ref={authAltchaHostRef}>
+              <AltchaWidget
+                challengeUrl="/api/altcha-challenge"
+                onVerified={(payload) => {
+                  setAuthField('altchaPayload', payload);
+                  setAuth((prev) => (
+                    prev.error?.includes('anti-bot') ? { ...prev, error: '' } : prev
+                  ));
+                }}
+                onExpire={() => {
+                  setAuthField('altchaPayload', '');
+                  setAuthField('error', 'La verificación anti-bot expiró. Vuelve a marcarla.');
+                }}
+                onError={() => {
+                  setAuthField('altchaPayload', '');
+                  setAuthField('error', 'No se pudo cargar la verificación anti-bot. Recarga la página.');
+                }}
+              />
+            </div>
+          )}
           {/* Honeypot anti-bot: oculto visualmente, nunca debe rellenarlo un usuario real */}
           <input
             type="text"
@@ -668,34 +687,9 @@ export default function App() {
             style={{ position: 'absolute', left: '-9999px', width: '1px', height: '1px', opacity: 0 }}
           />
           {auth.isRegistering && (
-            <>
-              <p className="text-[11px] text-[#64748b] -mt-2">
-                Mínimo 8 caracteres, incluyendo al menos 3 de: mayúsculas, minúsculas, números y símbolos.
-              </p>
-              {isTurnstileConfigured() ? (
-                <Turnstile
-                  siteKey={TURNSTILE_SITE_KEY}
-                  onSuccess={(token) => {
-                    setAuthField('captchaToken', token);
-                    setAuth((prev) => (
-                      prev.error?.includes('anti-bot') ? { ...prev, error: '' } : prev
-                    ));
-                  }}
-                  onExpire={() => {
-                    setAuthField('captchaToken', '');
-                    setAuthField('error', 'La verificación anti-bot expiró. Vuelve a completarla.');
-                  }}
-                  onError={() => {
-                    setAuthField('captchaToken', '');
-                    setAuthField('error', 'No se pudo cargar la verificación anti-bot. Recarga la página o contacta al administrador.');
-                  }}
-                />
-              ) : (
-                <p className="text-xs text-amber-400 rounded-lg border border-amber-500/30 bg-amber-500/10 p-2">
-                  Registro temporalmente no disponible: la verificación anti-bot no está configurada en el servidor.
-                </p>
-              )}
-            </>
+            <p className="text-[11px] text-[#64748b] -mt-2">
+              Mínimo 8 caracteres, incluyendo al menos 3 de: mayúsculas, minúsculas, números y símbolos.
+            </p>
           )}
             </>
           )}
@@ -705,7 +699,7 @@ export default function App() {
           </button>
         </form>
         {!auth.pendingVerification && (auth.isRegistering || PUBLIC_REGISTRATION_ENABLED) && (
-          <button onClick={() => setAuth(p => ({ ...p, isRegistering: !p.isRegistering, captchaToken: '', error: '' }))} className="w-full text-xs text-[#38bdf8] hover:underline">{auth.isRegistering ? '¿Tienes cuenta?' : '¿Sin cuenta?'}</button>
+          <button onClick={() => setAuth(p => ({ ...p, isRegistering: !p.isRegistering, altchaPayload: '', error: '' }))} className="w-full text-xs text-[#38bdf8] hover:underline">{auth.isRegistering ? '¿Tienes cuenta?' : '¿Sin cuenta?'}</button>
         )}
       </div>
     </div>
