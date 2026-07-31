@@ -23,7 +23,7 @@ Todo el stack se orquesta con **Docker Compose**, lo que permite levantar fronte
 - Autenticación JWT con cookies `httpOnly`, refresh tokens y revocación en Redis.
 - Roles (`admin` / `user`) con panel de administración de usuarios.
 - Rate limiting progresivo en login y registro.
-- Protección anti-bot con **Cloudflare Turnstile** (CAPTCHA).
+- Protección anti-bot con **ALTCHA** (CAPTCHA proof-of-work, sin tracking).
 - Detección de prompt injection y sanitización de salidas del LLM.
 - Content Security Policy (CSP) configurable y headers de seguridad.
 
@@ -74,14 +74,21 @@ Variables **obligatorias** antes del primer arranque:
 JWT_SECRET=genera-un-secreto-aleatorio-de-al-menos-32-caracteres
 ```
 
-Para **desarrollo local** (sin Turnstile ni HTTPS), añade o descomenta:
+Para **desarrollo local** (sin HTTPS estricto), añade o descomenta:
 
 ```env
 APP_ENV=development
-TURNSTILE_SKIP_VERIFY=true
+ALTCHA_HMAC_KEY=dev-local-altcha-hmac-key-min-32-chars!!
+ALTCHA_SKIP_VERIFY=true
 COOKIE_SECURE=false
 COOKIE_SAMESITE=strict
 CSP_CONNECT_SRC='self' https://challenges.cloudflare.com http://localhost:8001 http://127.0.0.1:8001
+```
+
+En **producción**, genera una clave HMAC real (mínimo 32 caracteres) y no uses `ALTCHA_SKIP_VERIFY`:
+
+```bash
+python -c "import secrets; print(secrets.token_urlsafe(32))"
 ```
 
 ### 3. Levantar los servicios
@@ -159,6 +166,7 @@ ChatApp/
 │   ├── document_processor.py   # Procesamiento de PDF, DOCX y Excel
 │   ├── database_manager.py     # SQLite — usuarios, chats, inventario
 │   ├── auth.py                 # JWT, cookies y refresh tokens
+│   ├── altcha_captcha.py       # Generación y verificación de retos ALTCHA (PoW)
 │   ├── security.py             # Rate limiting, prompt injection, CSP helpers
 │   ├── config.py               # Configuración centralizada
 │   ├── setup_admin.py          # Script CLI para crear administradores
@@ -170,6 +178,8 @@ ChatApp/
 ├── frontend/                   # Interfaz de usuario (React + Vite)
 │   ├── src/
 │   │   ├── App.jsx             # Componente principal — chat, auth, navegación
+│   │   ├── components/
+│   │   │   └── AltchaWidget.jsx # Wrapper React del web component ALTCHA
 │   │   ├── UserAdmin.jsx       # Panel de administración de usuarios
 │   │   ├── RoleManager.jsx     # Gestión de roles
 │   │   ├── InventoryCRUD.jsx   # CRUD de inventario
@@ -231,8 +241,107 @@ ChatApp/
 | **Backend** | Python 3.11, FastAPI, Uvicorn, LangChain, ChromaDB |
 | **IA local** | Ollama — `qwen2.5:3b-instruct`, `nomic-embed-text` |
 | **Datos** | SQLite (relacional), ChromaDB (vectores), Redis (caché) |
-| **Seguridad** | JWT, Cloudflare Turnstile, SlowAPI, CSP |
+| **Seguridad** | JWT, ALTCHA (PoW), SlowAPI, CSP |
 | **DevOps** | Docker, Docker Compose, Cloudflare Tunnel |
+
+---
+
+## ALTCHA — CAPTCHA anti-bot
+
+La aplicación usa [ALTCHA](https://altcha.org/) como CAPTCHA **privacy-first** basado en proof-of-work (PoW). No depende de servicios externos de terceros ni rastrea al usuario. Sustituye la integración legacy de Cloudflare Turnstile.
+
+### Dónde se aplica
+
+| Acción | ¿Requiere ALTCHA? |
+|--------|-------------------|
+| **Inicio de sesión** (`POST /api/auth/login`) | Sí |
+| Registro de cuenta | No |
+| Chat / mensajes | No |
+
+En la pantalla de login el widget aparece como **checkbox desmarcado**. El usuario debe marcarlo manualmente; solo entonces se ejecuta el PoW en el navegador (~1 s) y se habilita el botón **Entrar**.
+
+### Versiones y dependencias
+
+| Componente | Versión / origen | Ubicación |
+|------------|------------------|-----------|
+| **Widget (frontend)** | ALTCHA **v3** vía jsDelivr | `frontend/index.html` |
+| **Librería Python (backend)** | `altcha>=2.0.0` | `backend/requirements.txt` |
+
+**Script del widget (CDN):**
+
+```html
+<script async defer type="module"
+  src="https://cdn.jsdelivr.net/npm/altcha@3/dist/main/altcha.js">
+</script>
+```
+
+> **Importante:** no uses `dist/altcha.min.js` en jsDelivr. Esa ruta sirve el bundle **v2** (atributo `challengeurl`) y es incompatible con la integración v3 de este proyecto (atributo `challenge`).
+
+Para fijar una versión concreta, sustituye `@3` por `@3.2.1` (o la última publicada en [npm](https://www.npmjs.com/package/altcha)).
+
+### Flujo de verificación
+
+```
+Usuario marca checkbox
+        │
+        ▼
+Widget GET /api/altcha-challenge  ──►  Backend genera reto HMAC (PBKDF2/SHA-256)
+        │
+        ▼
+Navegador resuelve PoW (Web Workers)
+        │
+        ▼
+POST /api/auth/login  { username, password, altcha: "<payload base64>" }
+        │
+        ▼
+Backend verify_solution() con ALTCHA_HMAC_KEY
+```
+
+### Archivos relevantes
+
+| Archivo | Rol |
+|---------|-----|
+| `frontend/index.html` | Carga el script oficial del widget v3 |
+| `frontend/src/components/AltchaWidget.jsx` | Monta `<altcha-widget>` con `challenge`, `auto="off"`, `type="checkbox"` |
+| `frontend/src/App.jsx` | Muestra el widget solo en login; envía el payload en el body |
+| `backend/altcha_captcha.py` | `build_altcha_challenge()` y `verify_altcha()` |
+| `backend/server.py` | Endpoint `GET /api/altcha-challenge` y verificación en login |
+| `frontend/nginx/default.conf.template` | CSP: `script-src` + `worker-src 'self' blob:` para jsDelivr y workers PoW |
+
+### Variables de entorno
+
+```env
+# Secreto HMAC para firmar retos y verificar soluciones (≥ 32 caracteres en producción)
+ALTCHA_HMAC_KEY=genera-un-secreto-aleatorio-de-al-menos-32-caracteres
+
+# Solo desarrollo / CI — omite verificación (NO usar en producción)
+# ALTCHA_SKIP_VERIFY=true
+```
+
+Docker Compose exige `ALTCHA_HMAC_KEY` definida en `.env` antes de levantar el backend.
+
+### Content Security Policy (CSP)
+
+nginx incluye en el frontend:
+
+- `script-src … https://cdn.jsdelivr.net` — script del widget
+- `worker-src 'self' blob:` — Web Workers del PoW
+- `connect-src` — debe incluir `'self'` para que el widget pueda llamar a `/api/altcha-challenge`
+
+El aviso en consola sobre un `.map` bloqueado desde jsDelivr es inofensivo (source map de depuración).
+
+### Desarrollo local
+
+Con `APP_ENV=development` y `ALTCHA_SKIP_VERIFY=true`, el backend acepta login sin payload válido. El widget sigue visible en la UI para probar el flujo completo.
+
+Para probar verificación real en local, define una `ALTCHA_HMAC_KEY` válida y deja `ALTCHA_SKIP_VERIFY=false`.
+
+### Referencias
+
+- Documentación: [altcha.org/docs](https://altcha.org/docs/v2/widget-integration/)
+- Migración v2 → v3: [Migrating from Widget v2](https://altcha.org/docs/v2/migration/widget-v2/)
+- Paquete npm: [altcha](https://www.npmjs.com/package/altcha)
+- Paquete Python: [altcha (PyPI)](https://pypi.org/project/altcha/)
 
 ---
 
