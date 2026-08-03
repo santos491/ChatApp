@@ -3,6 +3,7 @@
 import os
 import sys
 import tempfile
+import threading
 import uuid
 from pathlib import Path
 
@@ -142,7 +143,96 @@ def test_chat_stream_invalid_conversation_id_returns_structured_400() -> None:
         }
 
 
+def test_chat_stream_rejects_prompt_over_300_chars() -> None:
+    """SEG-AF-01: el esquema debe rechazar preguntas >300 chars (HTTP 422)."""
+    db = server.rag_engine.db_messages
+    if not db.get_user("local_alice"):
+        db.register_user(
+            "local_alice",
+            "Strong!Pass1",
+            email="alice@example.test",
+            email_verified=True,
+        )
+
+    with TestClient(server.app, base_url="http://localhost") as client:
+        response = client.post(
+            "/api/chat/stream",
+            headers=_authorization("local_alice"),
+            json={"question": "x" * 301},
+        )
+        assert response.status_code == 422
+        assert response.json() == {"detail": "Estructura de solicitud no válida."}
+
+
+def test_chat_stream_accepts_prompt_at_300_chars(monkeypatch) -> None:
+    """SEG-AF-01: 300 chars exactos siguen siendo válidos."""
+    db = server.rag_engine.db_messages
+    if not db.get_user("local_alice"):
+        db.register_user(
+            "local_alice",
+            "Strong!Pass1",
+            email="alice@example.test",
+            email_verified=True,
+        )
+
+    def fake_query_stream(question, conversation_id, username=None):
+        yield {"type": "final", "content": "ok"}
+        yield {"type": "sources", "content": []}
+
+    monkeypatch.setattr(server.rag_engine, "query_stream", fake_query_stream)
+
+    with TestClient(server.app, base_url="http://localhost") as client:
+        response = client.post(
+            "/api/chat/stream",
+            headers=_authorization("local_alice"),
+            json={"question": "x" * 300},
+        )
+        assert response.status_code == 200
+        assert "text/event-stream" in response.headers.get("content-type", "")
+
+
+def test_chat_stream_returns_503_when_slots_are_exhausted(monkeypatch) -> None:
+    """SEG-AF-01: si no hay slots de stream disponibles, devuelve 503."""
+    db = server.rag_engine.db_messages
+    if not db.get_user("local_alice"):
+        db.register_user(
+            "local_alice",
+            "Strong!Pass1",
+            email="alice@example.test",
+            email_verified=True,
+        )
+
+    sem = threading.BoundedSemaphore(1)
+    acquired = sem.acquire(blocking=False)
+    assert acquired is True
+    monkeypatch.setattr(server, "CHAT_STREAM_CONCURRENCY_SEMAPHORE", sem)
+
+    try:
+        with TestClient(server.app, base_url="http://localhost") as client:
+            response = client.post(
+                "/api/chat/stream",
+                headers=_authorization("local_alice"),
+                json={"question": "hola"},
+            )
+            assert response.status_code == 503
+            assert response.json() == {
+                "error": "service_saturated",
+                "message": "Servicio temporalmente saturado. Intenta nuevamente en unos segundos.",
+            }
+    finally:
+        sem.release()
+
+
 def test_chat_without_conversation_id_creates_uuid(monkeypatch) -> None:
+    db = server.rag_engine.db_messages
+    if not db.get_user("local_alice"):
+        db.register_user(
+            "local_alice",
+            "Strong!Pass1",
+            email="alice@example.test",
+            email_verified=True,
+        )
+
     def fake_query_stream(question, conversation_id, username=None):
         yield {"type": "final", "content": "respuesta de prueba"}
         yield {"type": "sources", "content": []}
@@ -156,8 +246,50 @@ def test_chat_without_conversation_id_creates_uuid(monkeypatch) -> None:
             json={"question": "hola"},
         )
         assert response.status_code == 200
-        assert uuid.UUID(response.json()["conversation_id"]).version == 4
-        assert response.json()["conversation_created_new"] is True
+        body = response.json()
+        assert uuid.UUID(body["conversation_id"]).version == 4
+        assert "conversation_created_new" not in body
+        assert "created_new" not in body
+        assert "fallback_reason" not in body
+
+
+def test_chat_with_foreign_conversation_id_returns_404(monkeypatch) -> None:
+    """SEG-AI-04 / IDOR: /api/chat alineado con stream — UUID ajeno → 404."""
+    db = server.rag_engine.db_messages
+    if not db.get_user("local_alice"):
+        db.register_user(
+            "local_alice",
+            "Strong!Pass1",
+            email="alice@example.test",
+            email_verified=True,
+        )
+    if not db.get_user("local_bob"):
+        db.register_user(
+            "local_bob",
+            "Strong!Pass1",
+            email="bob@example.test",
+            email_verified=True,
+        )
+    foreign_id = str(uuid.uuid4())
+    db.create_conversation(foreign_id, "local_bob")
+
+    def fake_query_stream(question, conversation_id, username=None):
+        yield {"type": "final", "content": "no debería ejecutarse"}
+        yield {"type": "sources", "content": []}
+
+    monkeypatch.setattr(server.rag_engine, "query_stream", fake_query_stream)
+
+    with TestClient(server.app, base_url="http://localhost") as client:
+        response = client.post(
+            "/api/chat",
+            headers=_authorization("local_alice"),
+            json={"question": "hola", "conversation_id": foreign_id},
+        )
+        assert response.status_code == 404
+        assert response.json() == {
+            "error": "conversation_not_found",
+            "message": "Conversación no encontrada.",
+        }
 
 def test_registration_disabled_returns_403() -> None:
     disabled_body = {
@@ -245,3 +377,21 @@ def test_registration_requires_email_verification(monkeypatch) -> None:
             },
         )
         assert login_after_verification.status_code == 200
+
+
+def test_seg_sec_02_unknown_api_routes_return_404_not_spa() -> None:
+    """SEG-SEC-02: rutas API inexistentes → 404 JSON; nunca index.html con HTTP 200."""
+    api_paths = ("/api/invalid", "/api/v1/ruta-falsa", "/api")
+    with TestClient(server.app, base_url="http://localhost") as client:
+        for path in api_paths:
+            response = client.get(path)
+            assert response.status_code == 404, (
+                f"{path} devolvió {response.status_code}, se esperaba 404"
+            )
+            content_type = response.headers.get("content-type", "")
+            assert "application/json" in content_type
+            assert "text/html" not in content_type
+            body = response.text.lower()
+            assert "<!doctype html" not in body
+            assert "<html" not in body
+            assert response.json() == {"detail": "Recurso no encontrado."}

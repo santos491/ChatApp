@@ -12,7 +12,9 @@ server {
     add_header Strict-Transport-Security "max-age=31536000; includeSubDomains" always;
     add_header Content-Security-Policy "default-src 'self'; script-src 'self' https://challenges.cloudflare.com https://cdn.jsdelivr.net; worker-src 'self' blob:; frame-src https://challenges.cloudflare.com; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src ${CSP_CONNECT_SRC}" always;
 
-    location /api/ {
+    # SEG-SEC-02: todo /api* va al backend REST (^~ incluye /api exacto y /api/...).
+    # Sin ^~, location / + try_files puede devolver index.html (200) en rutas API inexistentes.
+    location ^~ /api {
         proxy_pass http://backend:8001;
         proxy_http_version 1.1;
         proxy_set_header Host $host;

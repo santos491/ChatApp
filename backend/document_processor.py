@@ -13,7 +13,7 @@ from pypdf import PdfReader
 from docx import Document as DocxDocument
 
 from config import CHUNK_SIZE, CHUNK_OVERLAP
-from security import detect_prompt_injection
+from security import detect_prompt_injection, format_public_inventory_record
 
 
 logger = logging.getLogger(__name__)
@@ -67,7 +67,9 @@ class DocumentProcessor:
             rows = []
             for idx, row in df.iterrows():
                 row_json = {col: self._normalize_value(val) for col, val in row.items() if str(val).strip() != ""}
-                row_text = f"[Registro Inventario Fila {idx + 1}] " + " | ".join([f"{col}: {val}" for col, val in row_json.items()])
+                # SEG-AI-01: solo campos públicos en indexación RAG (sin P.Compra ni ubicación).
+                public_line = format_public_inventory_record(row_json)
+                row_text = public_line or f"[Registro Inventario Fila {idx + 1}]"
                 rows.append({"row_text": row_text, "row_json": row_json})
             return rows
         except Exception as e:

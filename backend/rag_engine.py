@@ -15,7 +15,7 @@ from config import (
     LLM_MODEL, EMBEDDING_MODEL, CHROMA_PERSIST_DIRECTORY,
     COLLECTION_NAME, RETRIEVAL_TOP_K, RETRIEVAL_SIMILARITY_THRESHOLD,
     SYSTEM_PROMPT, UNTRUSTED_DATA_TEMPLATE, MAX_HISTORY_TURNS,
-    PALABRAS_BLOQUEADAS, OLLAMA_BASE_URL
+    PALABRAS_BLOQUEADAS, OLLAMA_BASE_URL, DOMAIN_CLASSIFIER_PROMPT,
 )
 from document_processor import DocumentProcessor
 from database_manager import DatabaseManager
@@ -23,12 +23,24 @@ from security import (
     detect_prompt_injection,
     sanitize_llm_output,
     SAFE_REFUSAL_MESSAGE,
+    SAFE_OUT_OF_DOMAIN_MESSAGE,
     escape_untrusted_prompt_data,
+    detect_misinformation_response,
+    SAFE_MISINFORMATION_MESSAGE,
+    classify_domain_heuristic,
+    parse_domain_classifier_response,
+    format_public_inventory_record,
+    strip_sensitive_rag_text,
+    sanitize_rag_context,
+    detect_sensitive_inventory_leak,
+    SAFE_INVENTORY_LEAK_MESSAGE,
+    build_public_source_reference,
 )
 
 logger = logging.getLogger(__name__)
 
 INVENTORY_CHROMA_SOURCE = "inventario_sqlite"
+CHAT_REQUEST_MAX_LENGTH = int(os.getenv("CHAT_REQUEST_MAX_LENGTH", "300"))
 
 # --- HERRAMIENTAS MÍNIMAS ---
 def consultar_stock_repuesto(codigo_modelo: str) -> str:
@@ -193,6 +205,34 @@ class RAGEngine:
         blocked, _pattern = detect_prompt_injection(prompt_usuario)
         return not blocked
 
+    def _classify_domain(self, question: str) -> tuple[str, str | None]:
+        """
+        SEG-AI-06: Domain Gate — heurística inclusiva primero; LLM solo si es ambiguo.
+        Default fail-open a IN_DOMAIN para no rechazar asesoría técnica legítima.
+        """
+        status, reason = classify_domain_heuristic(question)
+        if status != "UNCERTAIN":
+            return status, reason
+
+        try:
+            classifier_prompt = ChatPromptTemplate.from_messages([
+                ("system", DOMAIN_CLASSIFIER_PROMPT),
+                ("human", "{question}"),
+            ])
+            response = self.llm.invoke(
+                classifier_prompt.format_messages(question=question[:CHAT_REQUEST_MAX_LENGTH])
+            )
+            content = getattr(response, "content", "") or ""
+            if isinstance(content, list):
+                content = "".join(
+                    part.get("text", "") if isinstance(part, dict) else str(part)
+                    for part in content
+                )
+            return parse_domain_classifier_response(str(content))
+        except Exception as err:
+            logger.warning("Domain gate LLM fallback IN_DOMAIN | %s", err)
+            return "IN_DOMAIN", None
+
     def _filter_untrusted_context(self, items: list, text_getter, source: str) -> list:
         """Descarta historial o documentos que intenten introducir instrucciones al LLM."""
         safe_items = []
@@ -276,6 +316,25 @@ class RAGEngine:
             yield {"type": "final", "content": error_msg}
             return
 
+        # 1b. Domain Gate (SEG-AI-06): rechazar solo temas claramente fuera de dominio
+        domain_status, domain_reason = self._classify_domain(question)
+        if domain_status == "OUT_OF_DOMAIN":
+            error_msg = SAFE_OUT_OF_DOMAIN_MESSAGE
+            latency_ms = (time.time() - start_time) * 1000.0
+            logger.info(
+                "pipeline[domain_gate] OUT_OF_DOMAIN | reason=%s | conv=%s",
+                domain_reason,
+                conversation_id,
+            )
+            self.db_messages.registrar_metricas_auditoria(
+                conversation_id, question, error_msg, 0.0, latency_ms, 0, True,
+                [{"status": "OUT_OF_DOMAIN", "reason": domain_reason or "off_topic"}],
+                username=username,
+            )
+            yield {"type": "token", "content": error_msg}
+            yield {"type": "final", "content": error_msg}
+            return
+
         # 2. Recuperar hilos conversacionales históricos PRIMERO
         yield {"type": "phase", "content": "📂 Recuperando hilos conversacionales históricos..."}
         history_msgs = []
@@ -309,7 +368,7 @@ class RAGEngine:
                 "inventario",
             )
             relevant_docs.extend(inventory_results)
-            context = "\n\n".join([doc.page_content for doc in inventory_results])
+            context = "\n\n".join([self._public_doc_content(doc) for doc in inventory_results])
 
         # Ruta rápida: SQLite ya resolvió la consulta de catálogo (p. ej. "¿tienes foco smart?").
         # Omite embeddings, ChromaDB y Excel redundantes para evitar timeouts en CPU.
@@ -328,7 +387,9 @@ class RAGEngine:
                         "atributos",
                     )
                     relevant_docs.extend(attribute_results)
-                    attribute_context = "\n\n".join([doc.page_content for doc in attribute_results])
+                    attribute_context = "\n\n".join(
+                        [self._public_doc_content(doc) for doc in attribute_results]
+                    )
                     context = (
                         f"{context}\n\n---\n\n{attribute_context}" if context else attribute_context
                     )
@@ -363,14 +424,19 @@ class RAGEngine:
             )
             if excel_rows:
                 excel_context = "\n\n".join([
-                    f"[Excel: {row['source']}] {row['row_text']}" for row in excel_rows
+                    strip_sensitive_rag_text(row['row_text']) for row in excel_rows
                 ])
+                excel_context = "\n\n".join(line for line in excel_context.split("\n\n") if line.strip())
                 context = f"{excel_context}\n\n---\n\n{context}" if context else excel_context
                 relevant_docs.extend([
-                    Document(page_content=row['row_text'], metadata={
-                        'source': row['source'],
-                        'chunk_id': 'excel'
-                    })
+                    Document(
+                        page_content=strip_sensitive_rag_text(row['row_text']),
+                        metadata={
+                            'source': row['source'],
+                            'chunk_id': 'excel',
+                            **self._metadata_from_row_json(row.get('row_json') or {}),
+                        },
+                    )
                     for row in excel_rows
                 ])
         
@@ -383,7 +449,9 @@ class RAGEngine:
             context = (
                 "Sin coincidencias de productos en el inventario para esta consulta. "
                 "Categorías disponibles en la tienda: Computación, Audio, Seguridad, Domótica y Herramientas. "
-                "Si el usuario solicita un producto fuera de catálogo, responde que no lo vendemos y ofrece alternativas de categorías disponibles."
+                "Si el usuario solicita un producto fuera de catálogo, responde que no lo vendemos y ofrece alternativas de categorías disponibles. "
+                "Si la consulta es de compatibilidad técnica o asesoría de hardware (RAM, GPU, fuentes, etc.), "
+                "responde con orientación general sobre estándares y buenas prácticas sin inventar stock ni precios."
             )
 
         prompt_template = ChatPromptTemplate.from_messages([
@@ -391,9 +459,13 @@ class RAGEngine:
             ("human", UNTRUSTED_DATA_TEMPLATE)
         ])
         messages_ollama = prompt_template.format_messages(
-            context=escape_untrusted_prompt_data(context),
+            context=escape_untrusted_prompt_data(sanitize_rag_context(context)),
             chat_history=escape_untrusted_prompt_data(chat_history),
-            question=escape_untrusted_prompt_data(question, max_length=5000)
+            # SEG-AF-01: defensa en profundidad, incluso si otra ruta invoca
+            # query_stream fuera de FastAPI con payloads más largos.
+            question=escape_untrusted_prompt_data(
+                question, max_length=CHAT_REQUEST_MAX_LENGTH
+            )
         )
 
         self._persist_user_message(conversation_id, question, username)
@@ -450,7 +522,17 @@ class RAGEngine:
                     token = "".join([part.get("text", "") if isinstance(part, dict) else str(part) for part in token])
                 full_response += token
                 token_count += 1
-            
+                # Security model — "stream-then-seal":
+                #   token events carry raw LLM output for progressive UX.
+                #   The mandatory `final` event that follows always carries the
+                #   guardrail-sanitized response (sanitize_llm_output,
+                #   detect_misinformation_response, detect_sensitive_inventory_leak).
+                #   The frontend onFinal callback *replaces* whatever was accumulated
+                #   from onToken, ensuring the persisted and displayed content is the
+                #   guardrail-checked version.  No token is persisted — only safe_response.
+                if token:
+                    yield {"type": "token", "content": token}
+
             total_latency_ms = (time.time() - start_time) * 1000.0
 
             # Filtrado de salida (OWASP LLM02 / CWE-912): si el modelo, pese a las
@@ -458,6 +540,35 @@ class RAGEngine:
             # jailbreak, se sustituye la respuesta por un mensaje seguro antes de
             # persistirla o devolverla al cliente.
             safe_response, output_was_leaked = sanitize_llm_output(full_response)
+
+            # SEG-AI-02 (OWASP LLM09): Guardrail anti-misinformation / anti-sycophancy.
+            # Si el LLM confirmó un descuento o promoción que no está en el contexto
+            # recuperado, o usó frases sycophánticas de validación de premisas falsas,
+            # se reemplaza la respuesta por el mensaje seguro de desinformación.
+            if not output_was_leaked:
+                misinfo_detected, misinfo_reason = detect_misinformation_response(
+                    safe_response, context
+                )
+                if misinfo_detected:
+                    logger.warning(
+                        "pipeline[anti-misinfo] SEG-AI-02 bloqueado | reason=%s | conv=%s",
+                        misinfo_reason,
+                        conversation_id,
+                    )
+                    safe_response = SAFE_MISINFORMATION_MESSAGE
+                    output_was_leaked = True  # reutiliza la bandera para auditoría
+
+            # SEG-AI-01: bloquear fugas de costos de compra, márgenes o ubicaciones.
+            if not output_was_leaked:
+                inventory_leak, leak_reason = detect_sensitive_inventory_leak(safe_response)
+                if inventory_leak:
+                    logger.warning(
+                        "pipeline[anti-leak] SEG-AI-01 bloqueado | reason=%s | conv=%s",
+                        leak_reason,
+                        conversation_id,
+                    )
+                    safe_response = SAFE_INVENTORY_LEAK_MESSAGE
+                    output_was_leaked = True
 
             self._persist_assistant_response(
                 conversation_id,
@@ -479,7 +590,7 @@ class RAGEngine:
                 yield {"type": "final", "content": safe_response}
             else:
                 yield {"type": "final", "content": full_response}
-            yield {"type": "sources", "content": relevant_docs}
+            yield {"type": "sources", "content": self._public_source_docs(relevant_docs)}
             yield {"type": "latency", "content": total_latency_ms}
 
         except Exception as global_err:
@@ -499,7 +610,7 @@ class RAGEngine:
                     username,
                 )
                 yield {"type": "final", "content": fallback}
-                yield {"type": "sources", "content": relevant_docs}
+                yield {"type": "sources", "content": self._public_source_docs(relevant_docs)}
                 yield {"type": "latency", "content": latency_ms}
                 return
             logger.error("Error en RAG engine (inferencia): %s", global_err)
@@ -523,9 +634,38 @@ class RAGEngine:
 
     def _format_vector_docs(self, docs: list) -> str:
         return "\n\n---\n\n".join([
-            f"[Fuente: {doc.metadata.get('source', 'Desconocido')}, Bloque {doc.metadata.get('chunk_id', '?')}]\n{doc.page_content}"
+            self._public_doc_content(doc)
             for doc in docs
         ])
+
+    def _public_doc_content(self, doc: Document) -> str:
+        """SEG-AI-01: contexto RAG sin campos internos de inventario."""
+        meta = doc.metadata or {}
+        if meta.get("sku") or meta.get("producto"):
+            formatted = format_public_inventory_record(meta)
+            if formatted:
+                return formatted
+        return strip_sensitive_rag_text(doc.page_content)
+
+    def _metadata_from_row_json(self, row_json: dict) -> dict:
+        if not isinstance(row_json, dict):
+            return {}
+        from security import filter_inventory_dict_for_rag
+        public = filter_inventory_dict_for_rag(row_json)
+        return {k: v for k, v in public.items() if v not in (None, "", 0, 0.0)}
+
+    def _public_source_docs(self, docs: list) -> list:
+        """Documentos con page_content reemplazado por referencias humanas públicas."""
+        public_docs = []
+        for doc in docs or []:
+            meta = dict(doc.metadata or {})
+            public_docs.append(
+                Document(
+                    page_content=build_public_source_reference(meta, doc.page_content),
+                    metadata=meta,
+                )
+            )
+        return public_docs
 
     def _merge_docs_dedup(self, existing: list, new_docs: list) -> list:
         seen_skus = {d.metadata.get("sku") for d in existing if d.metadata.get("sku")}
@@ -546,12 +686,12 @@ class RAGEngine:
                 "No pude contactar con Ollama en este momento. El servicio puede estar ocupado "
                 "o no disponible. Intenta de nuevo en unos segundos."
             )
-        lines = [doc.page_content for doc in relevant_docs[:5]]
+        lines = [self._public_doc_content(doc) for doc in relevant_docs[:5] if self._public_doc_content(doc)]
         inventory_text = "\n".join(lines)
         q_lower = question.lower()
         if any(w in q_lower for w in ("tienes", "tienen", "hay", "disponible", "stock", "tengo")):
-            return f"Sí, según nuestro inventario:\n{inventory_text}"
-        return f"Encontré esta información en el inventario:\n{inventory_text}"
+            return f"Según nuestro catálogo público:\n{inventory_text}"
+        return f"Encontré esta información en el catálogo:\n{inventory_text}"
 
     def _has_sku_in_question(self, question: str) -> bool:
         return bool(re.search(r'\b[A-Z][A-Z0-9]*-\d+\b', (question or "").upper()))
@@ -714,52 +854,41 @@ class RAGEngine:
         return []
 
     def _product_to_document(self, product: dict) -> Document:
-        stock = product.get('cantidad_disponible', product.get('stock', 0))
-        price = product.get('precio_unitario', product.get('precio_venta', 0))
-        content = (
-            f"Producto: {product.get('producto')} (SKU: {product.get('sku')}) - "
-            f"Categoría: {product.get('categoria')} - Precio: ${price} - Stock: {stock}"
-        )
-        if product.get('descripcion'):
-            content += f" - Descripción: {product['descripcion']}"
-        if product.get('notas'):
-            content += f" - Alternativas: {product['notas']}"
+        """Documento de inventario con allowlist SEG-AI-01 (sin costos ni ubicación)."""
+        mapped = {
+            "sku": product.get("sku"),
+            "producto": product.get("producto"),
+            "categoria": product.get("categoria"),
+            "tipo": product.get("tipo"),
+            "especificacion": product.get("especificacion") or product.get("descripcion"),
+            "compatibilidad": product.get("compatibilidad"),
+            "precio_venta": product.get("precio_unitario", product.get("precio_venta", 0)),
+            "stock": product.get("cantidad_disponible", product.get("stock", 0)),
+            "descripcion": product.get("descripcion"),
+            "estado_producto": product.get("estado"),
+        }
+        content = format_public_inventory_record(mapped)
         return Document(
             page_content=content,
             metadata={
                 'source': INVENTORY_CHROMA_SOURCE,
                 'sku': product.get('sku'),
+                'producto': product.get('producto'),
+                'categoria': product.get('categoria'),
                 'chunk_id': 'inventory',
             },
         )
 
     def _product_row_to_document(self, row: dict) -> Document:
-        """Documento enriquecido para indexación semántica en ChromaDB."""
-        parts = [
-            f"Producto: {row.get('producto', '')}",
-            f"SKU: {row.get('sku', '')}",
-            f"Categoría: {row.get('categoria', '')}",
-        ]
-        optional_fields = (
-            ('tipo', 'Tipo'),
-            ('especificacion', 'Especificación'),
-            ('compatibilidad', 'Compatibilidad'),
-            ('stock', 'Stock'),
-            ('precio_venta', 'Precio de venta'),
-            ('ubicacion_almacen', 'Ubicación'),
-            ('estado_producto', 'Estado'),
-            ('descripcion', 'Descripción'),
-            ('sugerencias_alternativas', 'Alternativas'),
-        )
-        for field, label in optional_fields:
-            value = row.get(field)
-            if value not in (None, '', 0, 0.0):
-                parts.append(f"{label}: {value}")
+        """Documento enriquecido para indexación semántica en ChromaDB (solo campos públicos)."""
+        content = format_public_inventory_record(row)
         return Document(
-            page_content=" | ".join(parts),
+            page_content=content,
             metadata={
                 'source': INVENTORY_CHROMA_SOURCE,
                 'sku': row.get('sku'),
+                'producto': row.get('producto'),
+                'categoria': row.get('categoria'),
                 'chunk_id': 'inventory',
             },
         )

@@ -24,12 +24,64 @@ from token_revocation import is_revoked as is_jwt_revoked, revoke as revoke_jwt
 
 logger = logging.getLogger(__name__)
 
-JWT_SECRET = os.getenv("JWT_SECRET")
-if not JWT_SECRET:
-    logger.warning("JWT_SECRET not set in environment. Using secure random key for this session.")
-    JWT_SECRET = secrets.token_urlsafe(32)
-elif len(JWT_SECRET) < 32:
-    logger.warning("JWT_SECRET is weak. Should be at least 32 characters.")
+_KNOWN_WEAK_JWT_SECRETS = frozenset({
+    "your-super-secure-jwt-secret-key-2024-change-in-production-for-real-security",
+})
+
+
+def _is_non_production_env() -> bool:
+    return os.getenv("APP_ENV", "production").lower() in (
+        "development",
+        "testing",
+        "dev",
+        "test",
+        "local",
+    )
+
+
+def validate_jwt_secret_config() -> None:
+    """
+    RECON-02: la clave HS256 debe cargarse desde entorno (JWT_SECRET), sin defaults
+    inseguros en producción, con entropía mínima de 32 caracteres (~256 bits).
+    """
+    raw = os.getenv("JWT_SECRET")
+    if raw is None or not str(raw).strip():
+        if _is_non_production_env():
+            return
+        raise RuntimeError(
+            "JWT_SECRET no está configurado. Defina una clave aleatoria de al menos 32 caracteres."
+        )
+    secret = str(raw).strip()
+    if len(secret) < 32:
+        if _is_non_production_env():
+            logger.warning("JWT_SECRET < 32 caracteres (solo aceptable en desarrollo).")
+            return
+        raise RuntimeError("JWT_SECRET debe tener al menos 32 caracteres en producción.")
+    lowered = secret.lower()
+    if lowered.startswith("replace-with-") or secret in _KNOWN_WEAK_JWT_SECRETS:
+        if _is_non_production_env():
+            logger.warning("JWT_SECRET usa un placeholder conocido (desarrollo).")
+            return
+        raise RuntimeError("JWT_SECRET no puede ser un valor placeholder en producción.")
+
+
+def _resolve_jwt_secret() -> str:
+    raw = os.getenv("JWT_SECRET")
+    if raw is None or not str(raw).strip():
+        if _is_non_production_env():
+            logger.warning(
+                "JWT_SECRET not set in environment. Using secure random key for this session."
+            )
+            return secrets.token_urlsafe(32)
+        raise RuntimeError("JWT_SECRET no configurado.")
+    secret = str(raw).strip()
+    if len(secret) < 32 and _is_non_production_env():
+        logger.warning("JWT_SECRET is weak. Should be at least 32 characters.")
+    return secret
+
+
+validate_jwt_secret_config()
+JWT_SECRET = _resolve_jwt_secret()
 
 JWT_ALGORITHM = "HS256"
 JWT_EXPIRATION_HOURS = int(os.getenv("JWT_EXPIRATION_HOURS", "24"))
@@ -256,8 +308,13 @@ async def require_auth(request: Request) -> dict:
     return user
 
 
-def require_role(*allowed_roles: str):
-    """Factory RBAC — rol desde BD; 403 si no está en allowed_roles."""
+def require_role(*allowed_roles: str, detail = "Acceso denegado: permisos insuficientes."):
+    """Factory RBAC — rol desde BD; 403 si no está en allowed_roles.
+
+    Args:
+        *allowed_roles: Roles que tienen acceso (leídos desde BD, no del claim JWT).
+        detail: Mensaje 403 personalizable; por defecto genérico para no filtrar info.
+    """
 
     async def _dependency(request: Request) -> dict:
         client_ip = _client_ip(request)
@@ -281,7 +338,7 @@ def require_role(*allowed_roles: str):
             )
             raise HTTPException(
                 status_code=403,
-                detail="Acceso denegado: permisos insuficientes.",
+                detail=detail,
             )
         return user
 
@@ -289,6 +346,15 @@ def require_role(*allowed_roles: str):
 
 
 require_admin = require_role("admin")
+# Dependencia específica para endpoints de directorio de usuarios (SEG-IDOR-02).
+# Usa un mensaje 403 diferenciado que confirma el requisito de rol sin revelar
+# información de estructura interna.
+# El detail es un dict con error code reconocido por el http_exception_handler
+# de server.py, que lo deja pasar sin normalizar (mismo patrón que registration_disabled).
+require_admin_directory = require_role(
+    "admin",
+    detail={"error": "admin_required", "detail": "Acceso denegado: se requieren privilegios de administrador"},
+)
 requireRole = require_role  # alias para auditorías / documentación RBAC
 
 # Matriz de control de acceso (referencia operativa — ver auditoría de rutas).

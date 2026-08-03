@@ -1,3 +1,4 @@
+import html
 import re
 import sqlite3
 import hashlib
@@ -410,6 +411,33 @@ class DatabaseManager:
             cursor.execute("SELECT username, role, created_at FROM users ORDER BY username")
             return [{"username": row[0], "role": row[1], "created_at": row[2]} for row in cursor.fetchall()]
 
+    def list_users_paginated(self, limit: int = 50, offset: int = 0) -> tuple:
+        """
+        Devuelve (lista_usuarios, total) para el directorio paginado de administradores.
+
+        Excluye deliberadamente password_hash, password_salt y cualquier campo
+        sensible interno; solo expone campos necesarios para la gestión operativa.
+        """
+        limit = max(1, min(limit, 200))   # clamp defensivo
+        offset = max(0, offset)
+        with self._get_connection() as conn:
+            total: int = conn.execute("SELECT COUNT(*) FROM users").fetchone()[0]
+            rows = conn.execute(
+                "SELECT id, username, role, created_at FROM users ORDER BY username LIMIT ? OFFSET ?",
+                (limit, offset),
+            ).fetchall()
+            users = [
+                {
+                    "id": str(row[0]),
+                    "username": row[1],
+                    "role": row[2],
+                    "created_at": row[3],
+                }
+                for row in rows
+            ]
+        return users, total
+
+
     def update_user_role(self, username: str, role: str) -> bool:
         username = username.strip().lower()
         role = role.strip().lower()
@@ -709,7 +737,12 @@ class DatabaseManager:
         Guarda un mensaje en la conversación de 'username'. Si la conversación no existe
         para ese usuario todavía, se crea automáticamente (comportamiento equivalente al
         anterior, pero ahora siempre con propietario explícito).
+
+        SEG-AF-02: el contenido se escapa con html.escape() antes de persistirse para
+        neutralizar payloads XSS Almacenado (<script>, <img onerror=…>, etc.).
         """
+        # SEG-AF-02 — sanitización HTML en capa de persistencia (defensa primaria).
+        safe_content = html.escape(str(content), quote=True) if content is not None else ""
         with self._get_connection() as conn:
             conv_pk = self._get_conversation_pk(conn, username, conversation_id)
             if conv_pk is None:
@@ -719,7 +752,7 @@ class DatabaseManager:
                 return
             conn.execute(
                 "INSERT INTO chat_messages (conversation_pk, role, content) VALUES (?, ?, ?)",
-                (conv_pk, role, content)
+                (conv_pk, role, safe_content)
             )
 
     def get_history(self, conversation_id: str, limit: int = 10, username: str = None):
@@ -837,6 +870,54 @@ class DatabaseManager:
                 (conversation_id,),
             ).fetchone()
             return row[0] if row else None
+
+    def get_all_conversations_admin(self, limit: int = 200, offset: int = 0) -> list:
+        """Lista TODAS las conversaciones del sistema — uso exclusivo de flujos de auditoría admin."""
+        with self._get_connection() as conn:
+            rows = conn.execute(
+                "SELECT c.id, c.user_id, c.username, c.title, c.created_at, c.updated_at "
+                "FROM conversations c ORDER BY c.updated_at DESC LIMIT ? OFFSET ?",
+                (limit, offset),
+            ).fetchall()
+            return [
+                {
+                    "id": r[0],
+                    "user_id": r[1],
+                    "username": r[2],
+                    "title": r[3],
+                    "created_at": r[4],
+                    "updated_at": r[5],
+                }
+                for r in rows
+            ]
+
+    def count_all_conversations(self) -> int:
+        """Cuenta total de conversaciones en el sistema — uso exclusivo admin."""
+        with self._get_connection() as conn:
+            row = conn.execute("SELECT COUNT(1) FROM conversations").fetchone()
+            return row[0] if row else 0
+
+    def delete_conversation(self, conversation_id: str, user_id: str) -> bool:
+        """
+        Elimina una conversación y sus mensajes (CASCADE) solo si pertenece a user_id.
+        Devuelve True si se eliminó, False si no existía o no pertenecía al usuario.
+        """
+        with self._get_connection() as conn:
+            conv_pk = self._get_conversation_pk_by_user_id(conn, user_id, conversation_id)
+            if conv_pk is None:
+                return False
+            conn.execute("DELETE FROM conversations WHERE pk = ?", (conv_pk,))
+            return True
+
+    def delete_conversation_admin(self, conversation_id: str) -> bool:
+        """
+        Elimina una conversación por ID sin verificar propietario — solo vía flujo admin con auditoría previa.
+        """
+        with self._get_connection() as conn:
+            result = conn.execute(
+                "DELETE FROM conversations WHERE id = ?", (conversation_id,)
+            )
+            return result.rowcount > 0
 
     def update_conversation_title(self, conversation_id: str, new_title: str, username: str):
         """Actualiza el título de una conversación, solo si pertenece a 'username'."""
